@@ -5,13 +5,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.util.Log
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 
 /**
  * 去字（text removal）。真機 A/B 定案＝兩門別，皆純 NCNN（`.param`/`.bin`）：
  *  - **boxfill（快速去字）**：逐區把去字遮罩像素平塗成背景色。瞬間、不跑模型；乾淨白泡完美、壓畫面是平色塊。
- *  - **aot（AI 去字·預設）**：AOT-GAN（m-i-t 漫畫權重）整頁一次縮到 [InpainterConfig.tileSize]（768）重建背景、全區重建。
+ *  - **aot（AI 去字·預設）**：有充分 RGB/空間背景證據的平色區只填既有去字遮罩；不確定區保留 AOT-GAN。
+ *    AOT-GAN（m-i-t 漫畫權重）整頁一次縮到 [InpainterConfig.tileSize]（768）重建背景，只貼回不確定區的遮罩。
  *    全卷積 → 任意尺寸；768＝畫質/記憶體/藏在翻譯下（§8 去字‖翻譯重疊）的甜蜜點。
  *
  * AOT I/O 契約（對齊 parity/inpaint_parity.py）：img∈[-1,1] 且洞歸零（m-i-t `img*(1-mask)`）、mask∈{0,1}(1=擦)、輸出∈[-1,1]。
@@ -56,8 +59,31 @@ class Inpainter(
                 return@coroutineScope result
             }
 
-            // aot（預設）：全區都跑 AOT-GAN 整頁重建；標 onArt 讓 Renderer 給黑字粗白邊。
-            regions.filterNot { it.preserveOriginal }.forEach { it.onArt = true }
+            // Do not hallucinate colored ink in demonstrably flat balloons. Classification reads
+            // original pixels only; a failed/undersampled classification always keeps AOT.
+            val radius = (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1)
+            val automatic = regions.filterNot { it.preserveOriginal }.mapNotNull { region ->
+                region.onArt = true
+                removalBounds(region, cfg.bboxPad.coerceAtLeast(0) + radius, w, h)?.let { bounds ->
+                    val background = flatBackground(page, textMask, bounds)
+                    if (background != null) {
+                        region.dbgStd = background.channelStd
+                        region.dbgWhite = background.meanLum
+                    }
+                    region to FlatBackgroundCandidate(bounds, background)
+                }
+            }
+            val candidates = automatic.map { it.second }
+            automatic.forEachIndexed { index, (region, candidate) ->
+                val background = candidate.background ?: return@forEachIndexed
+                flatFillAutomatic(result, maskPx, candidate.bounds, background.color, flatBackgroundBlockers(index, candidates))
+                // Overlap with an uncertain/different-color region may leave some pixels for AOT.
+                region.onArt = hasMaskPixels(maskPx, w, candidate.bounds)
+            }
+            if (maskPx.none { (it and 0xFF) > 127 }) {
+                transferred = true
+                return@coroutineScope result
+            }
             val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             try {
                 maskBmp.setPixels(maskPx, 0, w, 0, 0, w, h)
@@ -171,6 +197,73 @@ class Inpainter(
     }
 
     private class BgStat(val meanLum: Float, val std: Float, val color: Int)
+
+    /** Covers every possible dilation tail, not only the original bbox + allow padding. */
+    private fun removalBounds(region: TextRegion, pad: Int, w: Int, h: Int): PixelBounds? {
+        val bounds = PixelBounds(
+            (floor(region.x0).toInt() - pad).coerceIn(0, w),
+            (floor(region.y0).toInt() - pad).coerceIn(0, h),
+            (ceil(region.x1).toInt() + pad).coerceIn(0, w),
+            (ceil(region.y1).toInt() + pad).coerceIn(0, h),
+        )
+        return bounds.takeIf { it.left < it.right && it.top < it.bottom }
+    }
+
+    /** Bounded row scratch: no additional page-sized RGB or tight-text IntArrays. */
+    private fun flatBackground(page: Bitmap, textMask: Bitmap, removal: PixelBounds): FlatBackground? {
+        val collar = FlatBackgroundEvidence.COLLAR_PIXELS
+        // A clipped page edge cannot provide evidence about the missing side of a text region.
+        if (removal.left < collar || removal.top < collar ||
+            removal.right > page.width - collar || removal.bottom > page.height - collar
+        ) return null
+        val bounds = PixelBounds(
+            (removal.left - collar).coerceAtLeast(0),
+            (removal.top - collar).coerceAtLeast(0),
+            (removal.right + collar).coerceAtMost(page.width),
+            (removal.bottom + collar).coerceAtMost(page.height),
+        )
+        val height = bounds.bottom - bounds.top
+        val evidence = FlatBackgroundEvidence(bounds.width, height)
+        val pixels = IntArray(bounds.width * minOf(BITMAP_CHUNK_ROWS, height))
+        val text = IntArray(pixels.size)
+        for (y in 0 until height step BITMAP_CHUNK_ROWS) {
+            val rows = minOf(BITMAP_CHUNK_ROWS, height - y)
+            page.getPixels(pixels, 0, bounds.width, bounds.left, bounds.top + y, bounds.width, rows)
+            textMask.getPixels(text, 0, bounds.width, bounds.left, bounds.top + y, bounds.width, rows)
+            for (dy in 0 until rows) for (x in 0 until bounds.width) {
+                val i = dy * bounds.width + x
+                evidence.observe(x, y + dy, pixels[i], (text[i] and 0xFF) > 127)
+            }
+        }
+        return evidence.classify()
+    }
+
+    /** Fill only claimed mask pixels; uncertain overlaps and protected mask holes remain untouched. */
+    private fun flatFillAutomatic(result: Bitmap, mask: IntArray, bounds: PixelBounds, color: Int, blockers: List<PixelBounds>) {
+        val height = bounds.bottom - bounds.top
+        val pixels = IntArray(bounds.width * minOf(BITMAP_CHUNK_ROWS, height))
+        for (y in bounds.top until bounds.bottom step BITMAP_CHUNK_ROWS) {
+            val rows = minOf(BITMAP_CHUNK_ROWS, bounds.bottom - y)
+            result.getPixels(pixels, 0, bounds.width, bounds.left, y, bounds.width, rows)
+            for (dy in 0 until rows) for (x in 0 until bounds.width) {
+                val pageX = bounds.left + x
+                val pageY = y + dy
+                val i = pageY * result.width + pageX
+                if ((mask[i] and 0xFF) > 127 && blockers.none { it.containsPixel(pageX, pageY) }) {
+                    pixels[dy * bounds.width + x] = color
+                    mask[i] = Color.BLACK
+                }
+            }
+            result.setPixels(pixels, 0, bounds.width, bounds.left, y, bounds.width, rows)
+        }
+    }
+
+    private fun hasMaskPixels(mask: IntArray, width: Int, bounds: PixelBounds): Boolean {
+        for (y in bounds.top until bounds.bottom) for (x in bounds.left until bounds.right) {
+            if ((mask[y * width + x] and 0xFF) > 127) return true
+        }
+        return false
+    }
 
     /**
      * 區 bbox 內「非文字(背景)」像素的亮度均值+std+平均色。tightPx＝未膨脹 textMask（量得到筆畫間的白）。

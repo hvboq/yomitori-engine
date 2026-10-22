@@ -108,9 +108,10 @@ data class TranslatorConfig(
 )
 
 data class InpainterConfig(
-    // 〔設定〕去字方法（真機 A/B 定案＝兩門別，皆純 NCNN；LaMa/逐格/auto 逐區路由/GPU 皆已退役移除）：
+    // 〔設定〕去字方法（兩門別，皆純 NCNN；LaMa/逐格/GPU 已退役移除）：
     //   boxfill＝「快速去字」：取字區就近的背景色平塗（瞬間、平/單色泡泡最乾淨；壓畫面/多彩會塗錯色塊＝粗糙）。不跑去字模型。
-    //   aot（預設）＝「AI 去字」：全區都跑 AOT-GAN 重建背景，整頁一次縮到 [tileSize]。走 NCNN AOT；去字被翻譯的網路等待蓋住(§8)，故 tile 大小幾乎不加牆鐘。
+    //   aot（預設）＝「AI 去字」：充分 RGB/空間證據的平色背景只填現有遮罩，避免幻覺色塊；不確定區才用 AOT-GAN。
+    //   AOT 整頁縮到 [tileSize]，只貼回不確定區的遮罩；全頁皆可靠平色時略過該次推論（模型仍載入/暖機）。
     val method: String = "aot",
     val tileSize: Int = 768,          // 整頁 AOT 去字解析度。AOT 全卷積·任意尺寸；768＝畫質/記憶體/藏在翻譯下的甜蜜點（真機 A/B 定案：512 忙碌區糊、1024 記憶體 2× 且貼翻譯天花板）。
     // 去字遮罩膨脹（半徑 = maskDilate/2）。★關鍵：漫畫在臉/頭髮上的字會描一圈白邊；遮罩太薄只蓋黑筆畫、
