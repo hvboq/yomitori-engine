@@ -32,6 +32,10 @@ class LlmTranslator(
     private val postProcess: ((String) -> String)? = null,
 ) : Translator {
 
+    // An arbitrary postProcess lambda cannot be identified safely from its class or toString().
+    override val translationContext: TranslationContext? =
+        if (postProcess == null) TranslationContext.fromTranslator(cfg) else null
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)

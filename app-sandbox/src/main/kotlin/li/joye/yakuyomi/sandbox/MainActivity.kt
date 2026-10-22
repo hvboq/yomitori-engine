@@ -267,20 +267,36 @@ class MainActivity : AppCompatActivity() {
                     imgs.forEachIndexed { i, asset ->
                         val tag = "圖${sel[i] + 1}"
                         val page = loadAssetBitmap(asset)
-                        when (val r = engine.translatePage(page)) { // §11：略過/失敗都保留原圖、不覆蓋
-                            is PageResult.Translated -> {
-                                val s = r.stats; total += s.wallMs
-                                log("[$tag] 偵測${s.detectMs} OCR${s.ocrMs} 譯${s.translateMs} 去字${s.inpaintMs} 排版${s.renderMs}｜頁實際${s.wallMs}ms(階段和${s.totalMs}、去字‖翻譯重疊省${s.totalMs - s.wallMs})｜${s.lines}行${s.regions}區留${s.kept}")
-                                addImage("$tag 成品（$modeLabel）", r.page)
+                        val r = engine.translatePage(page)
+                        try {
+                            when (r) { // §11：略過/失敗都保留原圖、不覆蓋
+                                is PageResult.Translated -> {
+                                    val s = r.stats; total += s.wallMs
+                                    log("[$tag] 偵測${s.detectMs} OCR${s.ocrMs} 譯${s.translateMs} 去字${s.inpaintMs} 排版${s.renderMs}｜頁實際${s.wallMs}ms(階段和${s.totalMs}、去字‖翻譯重疊省${s.totalMs - s.wallMs})｜${s.lines}行${s.regions}區留${s.kept}")
+                                    addImage("$tag 成品（$modeLabel）", r.page)
+                                }
+                                is PageResult.Skipped -> {
+                                    val s = r.stats; total += s.totalMs
+                                    log("[$tag] 略過：${r.reason}｜偵測${s.detectMs} OCR${s.ocrMs}｜${s.lines}行${s.regions}區（保留原圖、不覆蓋）")
+                                    addImage("$tag 原圖（略過：${r.reason}）", page)
+                                }
+                                is PageResult.Partial -> {
+                                    total += r.stats.wallMs
+                                    log("[$tag] 部分 OCR：仍有未讀區域，不能記完成（本診斷不保存重試 journal）")
+                                    addImage("$tag 部分成果（原文保留）", r.page)
+                                }
+                                is PageResult.Failed -> {
+                                    log("[$tag] ✗ 失敗：${r.reason}（保留原圖、不覆蓋、可重試）")
+                                    addImage("$tag 原圖（失敗：${r.reason}）", page)
+                                }
                             }
-                            is PageResult.Skipped -> {
-                                val s = r.stats; total += s.totalMs
-                                log("[$tag] 略過：${r.reason}｜偵測${s.detectMs} OCR${s.ocrMs}｜${s.lines}行${s.regions}區（保留原圖、不覆蓋）")
-                                addImage("$tag 原圖（略過：${r.reason}）", page)
-                            }
-                            is PageResult.Failed -> {
-                                log("[$tag] ✗ 失敗：${r.reason}（保留原圖、不覆蓋、可重試）")
-                                addImage("$tag 原圖（失敗：${r.reason}）", page)
+                        } finally {
+                            // Displayed page bitmaps remain view-owned; unused raw masks do not.
+                            when (r) {
+                                is PageResult.Translated -> r.analysis?.mask?.recycle()
+                                is PageResult.Partial -> r.analysis.mask.recycle()
+                                is PageResult.Skipped -> r.analysis?.mask?.recycle()
+                                is PageResult.Failed -> Unit
                             }
                         }
                     }

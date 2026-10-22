@@ -7,6 +7,27 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class PageProgressTest {
+    @Test fun explicitNoTextDetectionIsFinalButUnspecifiedEmptyStateIsInvalid() {
+        val noText = PageProgress(1000, 1400, emptyList(), noTextDetected = true)
+        noText.validateFor(1000, 1400)
+        assertFalse(noText.hasPending)
+        assertTrue(noText.pendingRegionIds.isEmpty())
+        assertTrue(noText.toTextRegions().isEmpty())
+        try {
+            noText.copy(noTextDetected = false).validateFor(1000, 1400)
+            fail("Empty progress must not acquire a completed state implicitly")
+        } catch (_: IllegalArgumentException) { }
+    }
+
+    @Test fun noTextDetectionCannotHideAnyDetectedOrPendingRegion() {
+        val pending = region("")
+        val progress = PageProgress.capture(1000, 1400, listOf(pending), listOf(RegionState.OCR_PENDING))
+        try {
+            progress.copy(noTextDetected = true).validateFor(1000, 1400)
+            fail("No-text proof must not coexist with detected regions")
+        } catch (_: IllegalArgumentException) { }
+    }
+
     @Test fun successfulAndPendingGroupsHaveDifferentPersistedStates() {
         val translated = region("既知").apply { translatedText = "성공" }
         val pending = region("読める", "")

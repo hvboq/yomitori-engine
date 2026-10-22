@@ -5,5 +5,8 @@ package li.joye.yakuyomi.engine
  * translate(queries) → 對應筆數的譯文；失敗的項回傳原文（§11 不變式：永不比原文更糟）。
  */
 interface Translator {
+    /** Context of this translator's actual prompt and postprocessing, without transport secrets. */
+    val translationContext: TranslationContext? get() = null
+
     suspend fun translate(queries: List<String>): List<String>
 }

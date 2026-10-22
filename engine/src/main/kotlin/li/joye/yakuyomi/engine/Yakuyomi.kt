@@ -11,9 +11,14 @@ import android.graphics.Typeface
  * val models = ModelSet.resolve(localModelFiles) ?: return   // 模型沒備齊 → 略過
  * Yakuyomi.create(models, alphabet, apiKey).use { engine ->
  *     for (bmp in pages) when (val r = engine.translatePage(bmp)) {
- *         is PageResult.Translated -> writeBack(r.page)
- *         is PageResult.Partial    -> { /* preserve original and pending progress; never mark done */ }
- *         is PageResult.Skipped    -> { /* 保留原圖 */ }
+ *         is PageResult.Translated -> {
+ *             try { writeBack(r.page) } finally { r.page.recycle(); r.analysis?.mask?.recycle() }
+ *         }
+ *         is PageResult.Partial    -> {
+ *             try { /* preserve original and pending progress; never mark done */ }
+ *             finally { r.page.recycle(); r.analysis.mask.recycle() }
+ *         }
+ *         is PageResult.Skipped    -> { r.analysis?.mask?.recycle() /* keep source */ }
  *         is PageResult.Failed     -> { /* 保留原圖、可重試 */ }
  *     }
  * }

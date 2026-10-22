@@ -19,8 +19,13 @@ sealed interface PageResult {
     /** Rendered safe groups; unread groups remain original and MUST NOT acquire a done marker. */
     data class Partial(val page: Bitmap, val stats: PageStats, val analysis: PageAnalysis) : PageResult
 
-    /** 沒東西可翻（偵測不到字 / 明確排除全部區域）：保留原圖、標記略過、**不覆蓋**。 */
-    data class Skipped(val reason: String, val stats: PageStats) : PageResult
+    /**
+     * No text or all regions intentionally kept; there is no rendered output to replace the input.
+     * Storage callers may restore a preserved source and commit this new final analysis when
+     * explicitly reanalyzing a previous translated display.
+     * When present, analysis owns its raw mask and explicit final progress; the caller must release it.
+     */
+    data class Skipped(val reason: String, val stats: PageStats, val analysis: PageAnalysis? = null) : PageResult
 
     /** 出錯（網路/429 重試後仍失敗/例外）：保留原圖、**不標記**、之後可重試。 */
     data class Failed(val reason: String) : PageResult
@@ -75,6 +80,12 @@ class Pipeline(
     private val typeface: Typeface? = null,
 ) : TranslationEngine {
 
+    override val translationContext: TranslationContext? = TranslationContext.forPipeline(
+        translator?.translationContext,
+        ocr.intentionalFilterContext,
+        cfg.translator.filterText,
+    )
+
     override suspend fun translatePage(page: Bitmap): PageResult = processPage(page, null)
 
     override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult = processPage(original, analysis)
@@ -100,7 +111,16 @@ class Pipeline(
                 detectMs = System.currentTimeMillis() - tDet
                 currentCoroutineContext().ensureActive()
                 if (detection.lines.isEmpty()) {
-                    return@coroutineScope PageResult.Skipped("No text detected", PageStats(0, 0, 0, detectMs, 0, 0, 0, 0))
+                    val progress = PageProgress(page.width, page.height, emptyList(), noTextDetected = true)
+                        .also { it.validateFor(page.width, page.height) }
+                    val analysis = PageAnalysis(requireNotNull(mask), emptyList(), progress)
+                    currentCoroutineContext().ensureActive()
+                    transferred = true
+                    return@coroutineScope PageResult.Skipped(
+                        "No text detected",
+                        PageStats(0, 0, 0, detectMs, 0, 0, 0, 0),
+                        analysis,
+                    )
                 }
                 stage = "ocr"
                 val tOcr = System.currentTimeMillis()
@@ -168,13 +188,18 @@ class Pipeline(
             }
             val translatedCount = states.count { it == RegionState.TRANSLATED }
             val hasPending = states.any { it == RegionState.OCR_PENDING }
+            val progress = PageProgress.capture(page.width, page.height, regions, states, intentionallyKept)
+            val analysis = PageAnalysis(requireNotNull(mask), regions, progress)
             // A resumed journal needs final progress even when every newly resolved group was
             // intentionally kept. Returning Skipped would leave its old pending state open.
             if (translatedCount == 0 && !hasPending && previous == null) {
+                currentCoroutineContext().ensureActive()
+                transferred = true
                 return@coroutineScope PageResult.Skipped(
                     "All regions intentionally kept",
                     PageStats(lines.size, regions.size, 0, detectMs, ocrMs, translateMs, 0, 0,
                         promptTokens = usage?.promptTokens ?: 0, completionTokens = usage?.completionTokens ?: 0),
+                    analysis,
                 )
             }
 
@@ -195,8 +220,6 @@ class Pipeline(
                 renderMs = System.currentTimeMillis() - tRn
             }
             currentCoroutineContext().ensureActive()
-            val progress = PageProgress.capture(page.width, page.height, regions, states, intentionallyKept)
-            val analysis = PageAnalysis(requireNotNull(mask), regions, progress)
             val stats = PageStats(lines.size, regions.size, translatedCount, detectMs, ocrMs, translateMs, inpaintMs, renderMs,
                 System.currentTimeMillis() - tWall, usage?.promptTokens ?: 0, usage?.completionTokens ?: 0)
             currentCoroutineContext().ensureActive()

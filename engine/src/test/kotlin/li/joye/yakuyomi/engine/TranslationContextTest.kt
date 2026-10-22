@@ -1,0 +1,216 @@
+package li.joye.yakuyomi.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TranslationContextTest {
+    @Test fun routingAndSamplingChangesKeepTheEffectiveTranslationContract() {
+        val cfg = koreanConfig()
+        val expected = TranslationContext.fromTranslator(cfg)
+        val changes = listOf(
+            cfg.copy(apiBase = "https://other.invalid/v1/chat/completions"),
+            cfg.copy(model = "different-model"),
+            cfg.copy(provider = "custom_openai"),
+            cfg.copy(temperature = 1.2),
+            cfg.copy(thinking = true),
+            cfg.copy(batchSize = 1, batchConcurrent = false),
+            cfg.copy(targetLang = "UNUSED_LEGACY_FIELD"),
+        )
+        for (changed in changes) assertEquals(expected, TranslationContext.fromTranslator(changed))
+    }
+
+    @Test fun changingTheSourceOrTargetLanguageChangesTheTranslationContract() {
+        val cfg = koreanConfig()
+        val expected = TranslationContext.fromTranslator(cfg)
+        assertNotEquals(expected, TranslationContext.fromTranslator(cfg.copy(fromLangName = "English")))
+        assertNotEquals(expected, TranslationContext.fromTranslator(cfg.copy(toLangName = "Chinese")))
+    }
+
+    @Test fun languageWhitespaceIsCanonicalizedExactlyAsThePromptUsesIt() {
+        val cfg = koreanConfig()
+        assertEquals(
+            TranslationContext.fromTranslator(cfg),
+            TranslationContext.fromTranslator(cfg.copy(fromLangName = " Japanese ", toLangName = " Korean ")),
+        )
+    }
+
+    @Test fun validFewShotSourceAndTargetChangesInvalidateTheContract() {
+        val cfg = koreanConfig().copy(sampleSource = "<|1|>ありがとう", sampleTarget = "<|1|>고마워")
+        val expected = TranslationContext.fromTranslator(cfg)
+        assertNotEquals(expected, TranslationContext.fromTranslator(cfg.copy(sampleSource = "<|1|>本当？")))
+        assertNotEquals(expected, TranslationContext.fromTranslator(cfg.copy(sampleTarget = "<|1|>감사합니다")))
+        assertNotEquals(expected, TranslationContext.fromTranslator(koreanConfig()))
+    }
+
+    @Test fun malformedAndOmittedFewShotsHaveTheSameEffectiveContract() {
+        val cfg = koreanConfig()
+        val expected = TranslationContext.fromTranslator(cfg)
+        val ineffectiveExamples = listOf(
+            cfg.copy(sampleSource = " ", sampleTarget = "ignored"),
+            cfg.copy(sampleSource = "ignored", sampleTarget = "\n"),
+            cfg.copy(sampleSource = "no marker", sampleTarget = "<|1|>번역"),
+            cfg.copy(sampleSource = "<|1|>one\n<|2|>two", sampleTarget = "<|1|>missing second"),
+            cfg.copy(sampleSource = "<|1|>one", sampleTarget = "<|1|>first\n<|1|>duplicate"),
+        )
+        for (changed in ineffectiveExamples) {
+            assertEquals(TranslationPrompt.messages(emptyList(), cfg), TranslationPrompt.messages(emptyList(), changed))
+            assertEquals(expected, TranslationContext.fromTranslator(changed))
+        }
+    }
+
+    @Test fun reorderedFewShotMarkersUseTheirNormalizedPromptOrder() {
+        val cfg = koreanConfig().copy(
+            sampleSource = "<|1|>one\n<|2|>two",
+            sampleTarget = "<|1|>하나\n<|2|>둘",
+        )
+        val reordered = cfg.copy(
+            sampleSource = "<|2|>two\n<|1|>one",
+            sampleTarget = "<|2|>둘\n<|1|>하나",
+        )
+        assertEquals(TranslationPrompt.messages(emptyList(), cfg), TranslationPrompt.messages(emptyList(), reordered))
+        assertEquals(TranslationContext.fromTranslator(cfg), TranslationContext.fromTranslator(reordered))
+    }
+
+    @Test fun suppressedBuiltInChineseExamplesDoNotCauseAnUnnecessaryRestart() {
+        val cfg = TranslatorConfig(toLangName = "Korean")
+        val withoutExample = cfg.copy(sampleSource = "", sampleTarget = "")
+        assertEquals(TranslationPrompt.messages(emptyList(), cfg), TranslationPrompt.messages(emptyList(), withoutExample))
+        assertEquals(TranslationContext.fromTranslator(cfg), TranslationContext.fromTranslator(withoutExample))
+    }
+
+    @Test fun fingerprintsAreDeterministicLowercaseSha256Values() {
+        val cfg = koreanConfig().copy(sampleSource = "<|1|>え？😀", sampleTarget = "<|1|>어?😀")
+        val context = TranslationContext.fromTranslator(cfg)
+        assertTrue(context.semanticFingerprint.matches(Regex("[0-9a-f]{64}")))
+        repeat(5) { assertEquals(context, TranslationContext.fromTranslator(cfg.copy())) }
+        assertTrue(context.toString().contains(context.semanticFingerprint))
+        assertFalse(context.toString().contains("え？"))
+        assertFalse(context.toString().contains("어?"))
+    }
+
+    @Test fun persistedFingerprintsRejectMalformedOrNoncanonicalValues() {
+        val invalidFingerprints = listOf(
+            "",
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            " ${"a".repeat(64)}",
+        )
+        for (invalid in invalidFingerprints) {
+            val failure = runCatching { TranslationContext(invalid) }.exceptionOrNull()
+            assertTrue("Expected an invalid fingerprint to be rejected", failure is IllegalArgumentException)
+        }
+    }
+
+    @Test fun llmContextUsesItsActualPromptAndExcludesApiCredentials() {
+        val cfg = koreanConfig()
+        val first = LlmTranslator(apiKey = "synthetic-key-a", cfg = cfg).translationContext
+        val second = LlmTranslator(apiKey = "synthetic-key-b", cfg = cfg).translationContext
+        assertEquals(TranslationContext.fromTranslator(cfg), first)
+        assertEquals(first, second)
+        assertFalse(first.toString().contains("synthetic-key"))
+    }
+
+    @Test fun unidentifiedTranslatorAndCustomPostprocessingCannotClaimSafeReuse() {
+        val unknown = object : Translator {
+            override suspend fun translate(queries: List<String>): List<String> = queries
+        }
+        assertNull(unknown.translationContext)
+        assertNull(LlmTranslator(apiKey = "synthetic-key", cfg = koreanConfig(), postProcess = { it }).translationContext)
+    }
+
+    @Test fun promptFieldBoundariesDoNotCollapseAdversarialValues() {
+        val pairs = listOf(
+            ("ab" to "c") to ("a" to "bc"),
+            ("a\u0000b" to "c") to ("a" to "b\u0000c"),
+            ("a\nuser\nb" to "c") to ("a" to "b\nuser\nc"),
+        )
+        for ((left, right) in pairs) {
+            assertNotEquals(
+                TranslationContext.fromTranslator(koreanConfig().copy(fromLangName = left.first, toLangName = left.second)),
+                TranslationContext.fromTranslator(koreanConfig().copy(fromLangName = right.first, toLangName = right.second)),
+            )
+        }
+    }
+
+    @Test fun inactiveBubbleThresholdsHaveOneCanonicalPolicy() {
+        val disabled = TranslationContext.forOcrPolicy(0)
+        for (threshold in listOf(Int.MIN_VALUE, -1, 51, Int.MAX_VALUE)) {
+            assertEquals(disabled, TranslationContext.forOcrPolicy(threshold))
+        }
+    }
+
+    @Test fun everyActiveBubbleThresholdRetainsItsIntentionalFilterPolicy() {
+        val contexts = (0..50).map { TranslationContext.forOcrPolicy(it) }
+        assertEquals(51, contexts.toSet().size)
+        assertTrue(contexts.all { it.semanticFingerprint.matches(Regex("[0-9a-f]{64}")) })
+    }
+
+    @Test fun unknownTranslatorOrOcrPolicyPreventsSafeContextReuse() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        val ocr = TranslationContext.forOcrPolicy(0)
+        assertNull(TranslationContext.forPipeline(null, ocr, null))
+        assertNull(TranslationContext.forPipeline(translator, null, null))
+        assertNull(TranslationContext.forPipeline(null, null, null))
+        assertNotNull(TranslationContext.forPipeline(translator, ocr, null))
+    }
+
+    @Test fun pipelineContextUsesTheActualTranslatorRatherThanAnUnrelatedConfig() {
+        val actualTranslator = LlmTranslator(apiKey = "synthetic-key", cfg = koreanConfig()).translationContext
+        val pipelineConfig = EngineConfig(translator = koreanConfig().copy(toLangName = "Chinese"))
+        val actualOcrPolicy = TranslationContext.forOcrPolicy(pipelineConfig.ocr.ignoreBubble)
+        val combined = TranslationContext.forPipeline(actualTranslator, actualOcrPolicy, pipelineConfig.translator.filterText)
+        assertEquals(TranslationContext.forPipeline(actualTranslator, actualOcrPolicy, null), combined)
+        assertNotEquals(
+            TranslationContext.forPipeline(TranslationContext.fromTranslator(pipelineConfig.translator), actualOcrPolicy, null),
+            combined,
+        )
+    }
+
+    @Test fun pipelineContextIncludesTheActualIntentionalOcrFilter() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        val noFilter = TranslationContext.forPipeline(translator, TranslationContext.forOcrPolicy(0), null)
+        assertNotEquals(noFilter, TranslationContext.forPipeline(translator, TranslationContext.forOcrPolicy(1), null))
+        assertNotEquals(noFilter, TranslationContext.forPipeline(translator, TranslationContext.forOcrPolicy(50), null))
+    }
+
+    @Test fun pipelineContextIncludesTheOutputTextFilter() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        val ocr = TranslationContext.forOcrPolicy(0)
+        val noFilter = TranslationContext.forPipeline(translator, ocr, null)
+        assertNotEquals(noFilter, TranslationContext.forPipeline(translator, ocr, "123"))
+        assertNotEquals(
+            TranslationContext.forPipeline(translator, ocr, "123"),
+            TranslationContext.forPipeline(translator, ocr, "456"),
+        )
+    }
+
+    @Test fun recoveryInferenceAndRenderingSettingsDoNotInvalidateExistingTargets() {
+        val cfg = EngineConfig(translator = koreanConfig())
+        val changed = cfg.copy(
+            ocr = cfg.ocr.copy(stripPad = 12, minProb = 0.1f, useBicubic = false, concurrency = 1),
+            inpainter = cfg.inpainter.copy(method = "boxfill", maskDilate = 12f),
+            render = cfg.render.copy(fontSizeMax = 42, fontBorder = false),
+        )
+        assertEquals(contextFor(cfg), contextFor(changed))
+    }
+
+    private fun contextFor(cfg: EngineConfig): TranslationContext? = TranslationContext.forPipeline(
+        TranslationContext.fromTranslator(cfg.translator),
+        TranslationContext.forOcrPolicy(cfg.ocr.ignoreBubble),
+        cfg.translator.filterText,
+    )
+
+    private fun koreanConfig() = TranslatorConfig(
+        toLangName = "Korean",
+        fromLangName = "Japanese",
+        sampleSource = "",
+        sampleTarget = "",
+    )
+}

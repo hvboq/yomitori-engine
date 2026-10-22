@@ -12,9 +12,14 @@ import android.graphics.Bitmap
  * ```
  * Yakuyomi.create(models, alphabet, apiKey).use { engine ->
  *     when (val r = engine.translatePage(bitmap)) {
- *         is PageResult.Translated -> writeBack(r.page)
- *         is PageResult.Partial    -> { /* preserve original + progress; never mark done */ }
- *         is PageResult.Skipped    -> { /* 保留原圖、不覆蓋 */ }
+ *         is PageResult.Translated -> {
+ *             try { writeBack(r.page) } finally { r.page.recycle(); r.analysis?.mask?.recycle() }
+ *         }
+ *         is PageResult.Partial    -> {
+ *             try { /* preserve original + progress; never mark done */ }
+ *             finally { r.page.recycle(); r.analysis.mask.recycle() }
+ *         }
+ *         is PageResult.Skipped    -> { r.analysis?.mask?.recycle() /* keep source */ }
  *         is PageResult.Failed     -> { /* 保留原圖、可重試 */ }
  *     }
  * }
@@ -22,6 +27,9 @@ import android.graphics.Bitmap
  * **執行緒**：[translatePage] 是 suspend、一次處理一頁，請在背景 dispatcher 呼叫；單一實例**非並發安全**（勿同實例同時翻多頁）。
  */
 interface TranslationEngine : AutoCloseable {
+    /** Actual immutable translation/selection semantics; unknown implementations must return null. */
+    val translationContext: TranslationContext? get() = null
+
     /**
      * 翻譯單頁。不會 recycle 輸入 [page]；Translated/Partial 的 page 是另一個新 bitmap。
      * The caller owns both the returned page and analysis mask and must recycle them.
@@ -35,6 +43,11 @@ interface TranslationEngine : AutoCloseable {
      * new translation requests. [original] and [analysis.mask] remain caller-owned; an output
      * analysis owns an independent mask copy. Implementations without resume support fail
      * explicitly rather than translating an already rendered page as if it were the original.
+     *
+     * This low-level API does not embed a context in PageProgress. Before calling it, the caller
+     * must compare the saved context with this instance's [translationContext]. Missing or changed
+     * semantics require fresh [translatePage] from the preserved original; never reuse old targets.
+     * The managed app service performs this guard atomically with engine registration.
      */
     suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult =
         PageResult.Failed("resume: engine does not support partial OCR progress")

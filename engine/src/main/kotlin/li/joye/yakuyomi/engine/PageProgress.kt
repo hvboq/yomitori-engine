@@ -47,6 +47,8 @@ data class PageProgress(
     val height: Int,
     val regions: List<RegionProgress>,
     val schemaVersion: Int = SCHEMA_VERSION,
+    /** Explicit final detector result; ordinary empty progress is never guessed as completed. */
+    val noTextDetected: Boolean = false,
 ) {
     val hasPending: Boolean get() = regions.any { it.state == RegionState.OCR_PENDING }
     val pendingRegionIds: List<Int> get() = regions.filter { it.state == RegionState.OCR_PENDING }.map { it.id }
@@ -56,6 +58,10 @@ data class PageProgress(
         require(schemaVersion == SCHEMA_VERSION) { "Unsupported OCR progress schema" }
         require(this.width == width && this.height == height && width > 0 && height > 0) {
             "OCR progress dimensions do not match original"
+        }
+        if (noTextDetected) {
+            require(regions.isEmpty()) { "No-text OCR progress contains detected regions" }
+            return
         }
         require(regions.isNotEmpty() && regions.size <= MAX_REGIONS) { "Invalid OCR progress region count" }
         var lineCount = 0

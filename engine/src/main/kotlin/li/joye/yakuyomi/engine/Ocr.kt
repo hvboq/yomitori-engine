@@ -48,6 +48,8 @@ class Ocr(
     private val cfg: OcrConfig = OcrConfig(),
 ) : OcrRecognizer {
 
+    override val intentionalFilterContext: TranslationContext = TranslationContext.forOcrPolicy(cfg.ignoreBubble)
+
     /** 實際生效的精度組合："NCNN"（原 param：全 fp16／fp32 依 cfg）或 "NCNN-mixed"（無 adb 時由呼叫端寫進 log 確認）。 */
     val backend: String
     private var ncnnHandle: Long = 0L

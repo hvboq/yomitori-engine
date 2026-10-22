@@ -8,6 +8,9 @@ import android.graphics.Bitmap
  * An empty return never means recognition succeeded: blank line text remains pending.
  */
 interface OcrRecognizer : AutoCloseable {
+    /** Only intentional exclusion semantics; decorators must delegate the actual recognizer's policy. */
+    val intentionalFilterContext: TranslationContext? get() = null
+
     suspend fun recognize(page: Bitmap, lines: List<TextLine>): Set<TextLine>
     fun warmUp()
     override fun close()
