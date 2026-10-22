@@ -1,0 +1,185 @@
+package li.joye.yakuyomi.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class PageProgressTest {
+    @Test fun successfulAndPendingGroupsHaveDifferentPersistedStates() {
+        val translated = region("既知").apply { translatedText = "성공" }
+        val pending = region("読める", "")
+        val regions = listOf(translated, pending)
+        val selection = selectOcrRegions(regions, emptySet())
+        val states = resolvedRegionStates(regions, null, selection, setOf(translated))
+        val saved = PageProgress.capture(1000, 1400, regions, states)
+        assertEquals(listOf(RegionState.TRANSLATED, RegionState.OCR_PENDING), states)
+        assertTrue(saved.hasPending)
+        assertEquals(listOf(1), saved.pendingRegionIds)
+        assertEquals(listOf("読める", ""), saved.regions[1].lines.map { it.text })
+        assertTrue(pending.preserveOriginal)
+    }
+
+    @Test fun allBlankGroupsRemainPending() {
+        val regions = listOf(region(""), region("", " \n"))
+        val states = resolvedRegionStates(regions, null, selectOcrRegions(regions, emptySet()), emptySet())
+        val saved = PageProgress.capture(1000, 1400, regions, states)
+        assertEquals(listOf(0, 1), saved.pendingRegionIds)
+        assertTrue(states.all { it == RegionState.OCR_PENDING })
+    }
+
+    @Test fun filteredSuccessfulGroupCannotHideASeparatePendingGroup() {
+        val regions = listOf(region("123").apply { translatedText = "123" }, region(""))
+        val selection = selectOcrRegions(regions, emptySet())
+        val states = resolvedRegionStates(regions, null, selection, TextFilter.apply(selection.ready).toSet())
+        val saved = PageProgress.capture(1000, 1400, regions, states)
+        assertEquals(listOf(RegionState.INTENTIONALLY_KEPT, RegionState.OCR_PENDING), states)
+        assertTrue(saved.hasPending)
+    }
+
+    @Test fun deliberateIgnoreIsFinalOnlyWhenNoOtherLineRemainsUnread() {
+        val mixed = region("", "")
+        val ignored = setOf(mixed.lines[0])
+        var selection = selectOcrRegions(listOf(mixed), ignored)
+        assertEquals(setOf(mixed), selection.pending)
+        assertTrue(selection.intentionallyKept.isEmpty())
+        mixed.lines[1].text = "読めた"
+        selection = selectOcrRegions(listOf(mixed), ignored)
+        assertTrue(selection.pending.isEmpty())
+        assertEquals(setOf(mixed), selection.intentionallyKept)
+        assertTrue(selection.ready.isEmpty())
+        val states = resolvedRegionStates(listOf(mixed), null, selection, emptySet())
+        val saved = PageProgress.capture(1000, 1400, listOf(mixed), states, ignored)
+        assertFalse(saved.hasPending)
+        assertTrue(saved.regions.single().lines[0].intentionallyKept)
+        assertFalse(saved.regions.single().lines[1].intentionallyKept)
+    }
+
+    @Test fun resolvingOneGroupCannotDowngradeOrResendAnExistingTranslatedGroup() {
+        val old = region("既知").apply { translatedText = "이전 번역" }
+        val ignored = region("123").apply { translatedText = "123" }
+        val retry = region("新しく", "読めた")
+        val regions = listOf(old, ignored, retry)
+        val before = listOf(RegionState.TRANSLATED, RegionState.INTENTIONALLY_KEPT, RegionState.OCR_PENDING)
+        val selection = selectOcrRegions(listOf(retry), emptySet())
+        assertEquals(listOf(retry), selection.ready)
+        retry.translatedText = "새로 읽음"
+        val after = resolvedRegionStates(regions, before, selection, setOf(retry))
+        assertEquals(listOf(RegionState.TRANSLATED, RegionState.INTENTIONALLY_KEPT, RegionState.TRANSLATED), after)
+        assertEquals("이전 번역", old.translatedText)
+        val saved = PageProgress.capture(1000, 1400, regions, after)
+        assertEquals(listOf(0, 1, 2), saved.regions.map { it.id })
+        assertFalse(saved.hasPending)
+    }
+
+    @Test fun unresolvedRetryKeepsPreviousTranslationAndItsStableIndex() {
+        val old = region("既知").apply { translatedText = "그대로" }
+        val retry = region("", "部分")
+        val regions = listOf(old, retry)
+        val previous = listOf(RegionState.TRANSLATED, RegionState.OCR_PENDING)
+        val after = resolvedRegionStates(regions, previous, selectOcrRegions(listOf(retry), emptySet()), emptySet())
+        val saved = PageProgress.capture(1000, 1400, regions, after)
+        assertEquals(previous, after)
+        assertEquals("그대로", saved.regions[0].translatedText)
+        assertEquals(1, saved.pendingRegionIds.single())
+    }
+
+    @Test fun captureAndRestoreDoNotShareMutableRecognitionOrTargets() {
+        val original = region("一行", "二行").apply { translatedText = "원래 번역"; onArt = true }
+        val saved = PageProgress.capture(1000, 1400, listOf(original), listOf(RegionState.TRANSLATED))
+        original.lines[0].text = "変えた"
+        original.translatedText = "변경"
+        original.onArt = false
+        val restored = saved.toTextRegions().single()
+        assertEquals(listOf("一行", "二行"), restored.lines.map { it.text })
+        assertEquals("원래 번역", restored.translatedText)
+        assertTrue(restored.onArt)
+        restored.lines[0].text = "別の変更"
+        restored.translatedText = "다시 변경"
+        assertEquals("一行", saved.regions.single().lines[0].text)
+        assertEquals("원래 번역", saved.regions.single().translatedText)
+    }
+
+    @Test fun restoredGeometryAndProtectionAreIdentical() {
+        val pending = region("", "読めた")
+        val saved = PageProgress.capture(1000, 1400, listOf(pending), listOf(RegionState.OCR_PENDING))
+        val restored = saved.toTextRegions().single()
+        assertEquals(pending.lines.map { it.quad }, restored.lines.map { it.quad })
+        assertEquals(pending.lines.map { it.score }, restored.lines.map { it.score })
+        assertEquals(pending.direction, restored.direction)
+        assertEquals(pending.angle, restored.angle)
+        assertEquals(pending.cx, restored.cx)
+        assertEquals(pending.cy, restored.cy)
+        assertEquals(pending.boxW, restored.boxW)
+        assertEquals(pending.boxH, restored.boxH)
+        assertTrue(restored.preserveOriginal)
+    }
+
+    @Test fun mismatchedOriginalDimensionsAndUnknownSchemaAreRejected() {
+        val saved = pendingProgress()
+        rejected { saved.validateFor(999, 1400) }
+        rejected { saved.copy(schemaVersion = 999).validateFor(1000, 1400) }
+    }
+
+    @Test fun duplicateOrReorderedIdsAreRejected() {
+        val first = pendingProgress().regions.single()
+        rejected { PageProgress(1000, 1400, listOf(first, first)).validateFor(1000, 1400) }
+        rejected { PageProgress(1000, 1400, listOf(first.copy(id = 2))).validateFor(1000, 1400) }
+    }
+
+    @Test fun aBlankLineCannotBeDeclaredTranslatedOrIntentionallyKept() {
+        val saved = pendingProgress()
+        val region = saved.regions.single()
+        rejected { saved.copy(regions = listOf(region.copy(state = RegionState.TRANSLATED, translatedText = "오류"))).validateFor(1000, 1400) }
+        rejected { saved.copy(regions = listOf(region.copy(state = RegionState.INTENTIONALLY_KEPT))).validateFor(1000, 1400) }
+        rejected { saved.copy(regions = listOf(region.copy(translatedText = "완료인 척"))).validateFor(1000, 1400) }
+    }
+
+    @Test fun nonfiniteAndMissingGeometryAreRejectedBeforeRendering() {
+        val saved = pendingProgress()
+        val region = saved.regions.single()
+        rejected { saved.copy(regions = listOf(region.copy(angle = Float.NaN))).validateFor(1000, 1400) }
+        rejected {
+            val bad = region.lines.single().copy(quad = listOf(Pt(Float.POSITIVE_INFINITY, 0f)))
+            saved.copy(regions = listOf(region.copy(lines = listOf(bad)))).validateFor(1000, 1400)
+        }
+        rejected { saved.copy(regions = emptyList()).validateFor(1000, 1400) }
+    }
+
+    @Test fun aNonCandidateCannotBeSilentlyTreatedAsTranslated() {
+        val pending = region("")
+        val selection = selectOcrRegions(listOf(pending), emptySet())
+        rejected { resolvedRegionStates(listOf(pending), null, selection, setOf(pending)) }
+    }
+
+    @Test fun finiteButOutOfImageCoordinatesAreRejected() {
+        val saved = pendingProgress()
+        val region = saved.regions.single()
+        val line = region.lines.single()
+        val outside = line.copy(quad = line.quad.map { Pt(it.x + 1000, it.y) })
+        rejected { saved.copy(regions = listOf(region.copy(lines = listOf(outside)))).validateFor(1000, 1400) }
+    }
+
+    private fun pendingProgress(): PageProgress = PageProgress.capture(
+        1000, 1400, listOf(region("")), listOf(RegionState.OCR_PENDING),
+    )
+
+    private fun region(vararg text: String): TextRegion = TextRegion(
+        text.mapIndexed { i, value ->
+            val y = 20f + i * 45f
+            TextLine(listOf(Pt(20f, y), Pt(180f, y), Pt(180f, y + 40f), Pt(20f, y + 40f)), 0.9f)
+                .apply { this.text = value; direction = "h" }
+        },
+        direction = "h", angle = 5f, cx = 100f, cy = 60f, boxW = 160f, boxH = text.size * 45f,
+    )
+
+    private fun rejected(block: () -> Unit) {
+        try {
+            block()
+            fail("Invalid progress must be rejected")
+        } catch (_: IllegalArgumentException) {
+            // Expected; never coerce corrupt progress into a completed page.
+        }
+    }
+}

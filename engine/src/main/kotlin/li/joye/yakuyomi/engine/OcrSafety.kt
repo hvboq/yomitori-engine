@@ -14,16 +14,3 @@ internal fun checkedOcrInputWidth(stripWidth: Int, rightMargin: Int): Int {
     if (width / 4 - 1 > OCR_MAX_TIME_STEPS) throw OcrInputTooLong(width)
     return width.toInt()
 }
-
-/** Never erase a whole grouped balloon when any of its detected lines remains unread. */
-internal fun completeOcrRegions(regions: List<TextRegion>): List<TextRegion> = regions.filter { region ->
-    val complete = region.lines.isNotEmpty() && region.lines.all { it.text.isNotBlank() }
-    region.preserveOriginal = !complete
-    complete
-}.also { complete ->
-    // All-blank pages keep their existing skip policy. A partly read page with nothing safe
-    // to translate is different: do not let the caller mark it as an OCR-empty success.
-    check(complete.isNotEmpty() || regions.none { it.sourceText.isNotBlank() }) {
-        "incomplete OCR: recognized text exists but no complete region can be translated"
-    }
-}

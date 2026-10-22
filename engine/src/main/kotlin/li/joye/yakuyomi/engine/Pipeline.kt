@@ -16,7 +16,10 @@ sealed interface PageResult {
     /** 成功：可覆蓋原檔 + 寫「已翻譯」marker。 */
     data class Translated(val page: Bitmap, val stats: PageStats, val analysis: PageAnalysis? = null) : PageResult
 
-    /** 沒東西可翻（偵測不到字 / OCR 全空 / 譯文全被過濾）：保留原圖、標記略過、**不覆蓋**。 */
+    /** Rendered safe groups; unread groups remain original and MUST NOT acquire a done marker. */
+    data class Partial(val page: Bitmap, val stats: PageStats, val analysis: PageAnalysis) : PageResult
+
+    /** 沒東西可翻（偵測不到字 / 明確排除全部區域）：保留原圖、標記略過、**不覆蓋**。 */
     data class Skipped(val reason: String, val stats: PageStats) : PageResult
 
     /** 出錯（網路/429 重試後仍失敗/例外）：保留原圖、**不標記**、之後可重試。 */
@@ -28,7 +31,7 @@ sealed interface PageResult {
  * 原圖由呼叫端持有（translatePage 的輸入）、去字方法由呼叫端決定，故不在此。
  * 序列化/落地（含 mask 轉文字塞 json）由呼叫端（reader）負責。
  */
-data class PageAnalysis(val mask: Bitmap, val regions: List<TextRegion>)
+data class PageAnalysis(val mask: Bitmap, val regions: List<TextRegion>, val progress: PageProgress? = null)
 
 /** 逐階段計時與計數（除錯/效能用）。 */
 data class PageStats(
@@ -56,21 +59,27 @@ data class PageStats(
  * Filtered regions retain their source pixels; only translated regions are erased and rendered.
  * Cancellation propagates to callers. Native inference stops at the next stage boundary.
  *
- * 模型由呼叫端建好傳入；本類不碰檔案、不管跨頁批次與 resume。
+ * 模型由呼叫端建好傳入；本類不碰檔案、不管跨頁批次。
+ * Partial progress is immutable and caller-persisted. Resume reuses detection geometry and only
+ * recognizes unread lines; final targets are rendered again from the caller's preserved original.
  * **生命週期**：[close] 會收掉傳入的 detector/ocr/inpainter 的原生 session ——
  * 走 [Yakuyomi.create] 時這三顆由工廠建、歸本 pipeline 所有，`use { }` 即可。
  * 進階：若你注入「想重用、共享」的元件，請自己管生命週期、別呼叫本 [close]（否則會把共享元件一起關掉）。
  */
 class Pipeline(
     private val detector: Detector,
-    private val ocr: Ocr,
+    private val ocr: OcrRecognizer,
     private val translator: Translator?, // null＝不翻譯（純偵測/OCR 除錯用）
     private val inpainter: Inpainter,
     private val cfg: EngineConfig = EngineConfig(),
     private val typeface: Typeface? = null,
 ) : TranslationEngine {
 
-    override suspend fun translatePage(page: Bitmap): PageResult = coroutineScope {
+    override suspend fun translatePage(page: Bitmap): PageResult = processPage(page, null)
+
+    override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult = processPage(original, analysis)
+
+    private suspend fun processPage(page: Bitmap, previous: PageAnalysis?): PageResult = coroutineScope {
         val tWall = System.currentTimeMillis()
         var stage = "detect"
         var mask: Bitmap? = null
@@ -79,36 +88,65 @@ class Pipeline(
         var transferred = false
         try {
             currentCoroutineContext().ensureActive()
-            val tDet = System.currentTimeMillis()
-            val detection = detector.detect(page)
-            mask = detection.textMask
-            val lines = detection.lines
-            val detectMs = System.currentTimeMillis() - tDet
-            currentCoroutineContext().ensureActive()
-            if (lines.isEmpty()) {
-                return@coroutineScope PageResult.Skipped("No text detected", PageStats(0, 0, 0, detectMs, 0, 0, 0, 0))
+            var detectMs = 0L
+            var initialOcrMs = 0L
+            val regions: List<TextRegion>
+            val previousStates: List<RegionState>?
+            val intentionallyKept = mutableSetOf<TextLine>()
+            if (previous == null) {
+                val tDet = System.currentTimeMillis()
+                val detection = detector.detect(page)
+                mask = detection.textMask
+                detectMs = System.currentTimeMillis() - tDet
+                currentCoroutineContext().ensureActive()
+                if (detection.lines.isEmpty()) {
+                    return@coroutineScope PageResult.Skipped("No text detected", PageStats(0, 0, 0, detectMs, 0, 0, 0, 0))
+                }
+                stage = "ocr"
+                val tOcr = System.currentTimeMillis()
+                intentionallyKept += ocr.recognize(page, detection.lines)
+                currentCoroutineContext().ensureActive()
+                regions = Grouping.group(detection.lines)
+                previousStates = null
+                // Include the initial grouping cost in recognition, as before.
+                initialOcrMs = System.currentTimeMillis() - tOcr
+            } else {
+                stage = "resume"
+                val progress = requireNotNull(previous.progress) { "Saved analysis has no resumable OCR progress" }
+                progress.validateFor(page.width, page.height)
+                require(progress.hasPending) { "Saved OCR progress contains no pending regions" }
+                require(!previous.mask.isRecycled && previous.mask.width == page.width && previous.mask.height == page.height) {
+                    "Saved OCR mask does not match original"
+                }
+                // Borrowed mask and mutable analysis stay caller-owned even on failure/cancellation.
+                mask = requireNotNull(previous.mask.copy(Bitmap.Config.ARGB_8888, false)) { "Could not copy saved OCR mask" }
+                regions = progress.toTextRegions()
+                previousStates = progress.regions.map { it.state }
+                progress.regions.zip(regions).forEach { (saved, region) ->
+                    saved.lines.zip(region.lines).forEach { (line, live) ->
+                        if (line.intentionallyKept) intentionallyKept += live
+                    }
+                }
             }
-
+            val lines = regions.flatMap { it.lines }
             stage = "ocr"
             val tOcr = System.currentTimeMillis()
-            ocr.recognize(page, lines)
-            currentCoroutineContext().ensureActive()
-            val regions = Grouping.group(lines)
-            // A nonempty concatenation can still contain an unread line. Protect that entire
-            // group, including its recognized text, rather than erase text absent from the request.
-            // If none are complete despite recognized text, the selector throws at stage "ocr"
-            // so chapter resume retries this page instead of marking it OCR-empty/done.
-            val textRegions = completeOcrRegions(regions)
-            val ocrMs = System.currentTimeMillis() - tOcr
-            if (textRegions.isEmpty()) {
-                return@coroutineScope PageResult.Skipped("OCR empty", PageStats(lines.size, regions.size, 0, detectMs, ocrMs, 0, 0, 0))
+            val retryRegions = if (previousStates == null) regions else regions.filterIndexed { index, _ ->
+                previousStates[index] == RegionState.OCR_PENDING
             }
-
+            if (previousStates != null) {
+                val unread = retryRegions.flatMap { it.lines }.filter { it.text.isBlank() && it !in intentionallyKept }
+                intentionallyKept += ocr.recognize(page, unread)
+            }
+            currentCoroutineContext().ensureActive()
+            val selection = selectOcrRegions(retryRegions, intentionallyKept)
+            val textRegions = selection.ready
+            val ocrMs = initialOcrMs + System.currentTimeMillis() - tOcr
             stage = "translate"
             val tTr = System.currentTimeMillis()
             var usage: Usage? = null
             val sources = textRegions.map { it.sourceText }
-            val translations = when (translator) {
+            val translations = if (sources.isEmpty()) emptyList() else when (translator) {
                 is LlmTranslator -> translator.translateDetailed(sources).let { result ->
                     check(result.error == null) { result.error.orEmpty() }
                     usage = result.usage
@@ -124,7 +162,15 @@ class Pipeline(
             currentCoroutineContext().ensureActive()
             val translateMs = System.currentTimeMillis() - tTr
             val kept = if (translator != null) TextFilter.apply(textRegions, cfg.translator.filterText) else textRegions
-            if (kept.isEmpty()) {
+            val states = resolvedRegionStates(regions, previousStates, selection, kept.toSet())
+            regions.forEachIndexed { index, region ->
+                region.preserveOriginal = states[index] != RegionState.TRANSLATED
+            }
+            val translatedCount = states.count { it == RegionState.TRANSLATED }
+            val hasPending = states.any { it == RegionState.OCR_PENDING }
+            // A resumed journal needs final progress even when every newly resolved group was
+            // intentionally kept. Returning Skipped would leave its old pending state open.
+            if (translatedCount == 0 && !hasPending && previous == null) {
                 return@coroutineScope PageResult.Skipped(
                     "All regions intentionally kept",
                     PageStats(lines.size, regions.size, 0, detectMs, ocrMs, translateMs, 0, 0,
@@ -132,28 +178,30 @@ class Pipeline(
                 )
             }
 
-            val translatedRegions = kept.toSet()
-            regions.forEach { it.preserveOriginal = it !in translatedRegions }
-
-            stage = "inpaint"
-            val tIp = System.currentTimeMillis()
-            // Wait for translation validation: excluded text must never enter the removal mask.
-            cleaned = inpainter.inpaint(page, regions, detection.textMask)
-            val inpaintMs = System.currentTimeMillis() - tIp
+            var inpaintMs = 0L
+            var renderMs = 0L
+            if (translatedCount == 0) {
+                rendered = requireNotNull(page.copy(Bitmap.Config.ARGB_8888, true)) { "Could not copy partial OCR page" }
+            } else {
+                stage = "inpaint"
+                val tIp = System.currentTimeMillis()
+                // Always render against the original; prior successful targets never re-enter the API.
+                cleaned = inpainter.inpaint(page, regions, requireNotNull(mask))
+                inpaintMs = System.currentTimeMillis() - tIp
+                currentCoroutineContext().ensureActive()
+                stage = "render"
+                val tRn = System.currentTimeMillis()
+                rendered = Renderer.render(cleaned, regions, cfg.render, typeface)
+                renderMs = System.currentTimeMillis() - tRn
+            }
             currentCoroutineContext().ensureActive()
-            stage = "render"
-            val tRn = System.currentTimeMillis()
-            rendered = Renderer.render(cleaned, regions, cfg.render, typeface)
-            val renderMs = System.currentTimeMillis() - tRn
+            val progress = PageProgress.capture(page.width, page.height, regions, states, intentionallyKept)
+            val analysis = PageAnalysis(requireNotNull(mask), regions, progress)
+            val stats = PageStats(lines.size, regions.size, translatedCount, detectMs, ocrMs, translateMs, inpaintMs, renderMs,
+                System.currentTimeMillis() - tWall, usage?.promptTokens ?: 0, usage?.completionTokens ?: 0)
             currentCoroutineContext().ensureActive()
             transferred = true
-            PageResult.Translated(
-                rendered,
-                PageStats(lines.size, regions.size, kept.size, detectMs, ocrMs, translateMs, inpaintMs, renderMs,
-                    System.currentTimeMillis() - tWall, usage?.promptTokens ?: 0, usage?.completionTokens ?: 0),
-                // Re-render needs both translated and protected regions to preserve the same pixels.
-                PageAnalysis(detection.textMask, regions),
-            )
+            if (hasPending) PageResult.Partial(rendered, stats, analysis) else PageResult.Translated(rendered, stats, analysis)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {

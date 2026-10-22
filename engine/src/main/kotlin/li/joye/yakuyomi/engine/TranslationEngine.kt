@@ -13,6 +13,7 @@ import android.graphics.Bitmap
  * Yakuyomi.create(models, alphabet, apiKey).use { engine ->
  *     when (val r = engine.translatePage(bitmap)) {
  *         is PageResult.Translated -> writeBack(r.page)
+ *         is PageResult.Partial    -> { /* preserve original + progress; never mark done */ }
  *         is PageResult.Skipped    -> { /* 保留原圖、不覆蓋 */ }
  *         is PageResult.Failed     -> { /* 保留原圖、可重試 */ }
  *     }
@@ -22,10 +23,21 @@ import android.graphics.Bitmap
  */
 interface TranslationEngine : AutoCloseable {
     /**
-     * 翻譯單頁。不會 recycle 輸入 [page]；成功時 [PageResult.Translated.page] 是**另一個新 bitmap**（非原物件）。
+     * 翻譯單頁。不會 recycle 輸入 [page]；Translated/Partial 的 page 是另一個新 bitmap。
+     * The caller owns both the returned page and analysis mask and must recycle them.
      * @param page 來源頁點陣圖（所有權仍屬呼叫端）。
      */
     suspend fun translatePage(page: Bitmap): PageResult
+
+    /**
+     * Retry only unresolved OCR groups using the immutable progress and raw detector mask saved
+     * with the original. Existing successful targets must remain unchanged and never be sent as
+     * new translation requests. [original] and [analysis.mask] remain caller-owned; an output
+     * analysis owns an independent mask copy. Implementations without resume support fail
+     * explicitly rather than translating an already rendered page as if it were the original.
+     */
+    suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult =
+        PageResult.Failed("resume: engine does not support partial OCR progress")
 
     /**
      * 單緒暖機：對每個原生 session（detector / OCR / 去字）各空跑一次推論，完成首次 lazy 初始化（權重預處理 / arena 配置等）。

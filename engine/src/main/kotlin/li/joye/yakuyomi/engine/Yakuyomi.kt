@@ -12,6 +12,7 @@ import android.graphics.Typeface
  * Yakuyomi.create(models, alphabet, apiKey).use { engine ->
  *     for (bmp in pages) when (val r = engine.translatePage(bmp)) {
  *         is PageResult.Translated -> writeBack(r.page)
+ *         is PageResult.Partial    -> { /* preserve original and pending progress; never mark done */ }
  *         is PageResult.Skipped    -> { /* 保留原圖 */ }
  *         is PageResult.Failed     -> { /* 保留原圖、可重試 */ }
  *     }

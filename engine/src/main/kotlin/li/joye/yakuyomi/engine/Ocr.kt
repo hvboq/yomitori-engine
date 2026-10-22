@@ -46,7 +46,7 @@ class Ocr(
     modelPath: String,
     private val dictionary: List<String>,
     private val cfg: OcrConfig = OcrConfig(),
-) : AutoCloseable {
+) : OcrRecognizer {
 
     /** 實際生效的精度組合："NCNN"（原 param：全 fp16／fp32 依 cfg）或 "NCNN-mixed"（無 adb 時由呼叫端寫進 log 確認）。 */
     val backend: String
@@ -103,18 +103,26 @@ class Ocr(
      * [OcrConfig.concurrent]＝true：多行並發（小圖塊吃不滿 intra-op→改單緒、並發填核，見 init）；false：逐行序列（現狀）。
      * 批次 padding 已否決（寬度差→padding 浪費）；此處是「並發」（零 padding），與批次不同。
      */
+    override suspend fun recognize(page: Bitmap, lines: List<TextLine>): Set<TextLine> =
+        recognize(page, lines, cfg.useBicubic)
+
     suspend fun recognize(
         page: Bitmap,
         lines: List<TextLine>,
-        bicubic: Boolean = cfg.useBicubic, // 裁切縮放內插法：true=手刻 bicubic（救小假名漏讀）、false=Canvas bilinear（現行）
-    ): Unit = coroutineScope {
+        bicubic: Boolean,
+    ): Set<TextLine> = coroutineScope {
+        val attempts = ocrRecoveryAttempts(cfg.stripPad, bicubic)
+        suspend fun recognizeLine(line: TextLine): TextLine? =
+            if (recognizeWithRecovery(line, attempts) { attempt, checkIgnore ->
+                recognizeOne(page, line, attempt.bicubic, attempt.stripPad, checkIgnore)
+            }) line else null
         if (cfg.concurrent && lines.size > 1) {
             val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
             lines.map { line ->
-                async(Dispatchers.Default) { sem.withPermit { recognizeOne(page, line, bicubic) } }
-            }.awaitAll()
+                async(Dispatchers.Default) { sem.withPermit { recognizeLine(line) } }
+            }.awaitAll().filterNotNull().toSet()
         } else {
-            for (line in lines) recognizeOne(page, line, bicubic)
+            lines.mapNotNull { recognizeLine(it) }.toSet()
         }
     }
 
@@ -122,7 +130,7 @@ class Ocr(
      * 暖機：對空白 strip 跑一次 OCR，讓 NCNN 首次 forward 的一次性配置（blob／workspace allocator、共用 PE 表 lazy 建表）
      * 先在單緒做完。併發翻多頁前先呼叫一次；strip 內容不重要（只為觸發一次 forward）。
      */
-    fun warmUp() {
+    override fun warmUp() {
         val strip = Bitmap.createBitmap(160, cfg.textHeight, Bitmap.Config.ARGB_8888)
         try {
             infer(stripToChw(strip))
@@ -134,20 +142,26 @@ class Ocr(
     }
 
     /** 單行 OCR：裁切→前處理→CTC→填 text。thread-safe：只寫自己的 line、JNI forward 可並發（1 緒 Net 不進全域鎖）、其餘皆 local/唯讀。 */
-    private suspend fun recognizeOne(page: Bitmap, line: TextLine, bicubic: Boolean) {
+    private suspend fun recognizeOne(
+        page: Bitmap,
+        line: TextLine,
+        bicubic: Boolean,
+        stripPad: Int,
+        checkIgnore: Boolean,
+    ): Boolean {
         currentCoroutineContext().ensureActive()
         // ★ 先外擴、再 sortPnts：sortPnts 定的點序是 warp 要的，擴完才排才不會亂序（擴張本身不改直/橫書判定）。
-        val quad = if (cfg.stripPad > 0) expandQuad(line.quad, cfg.stripPad, page.width, page.height) else line.quad
+        val quad = if (stripPad > 0) expandQuad(line.quad, stripPad, page.width, page.height) else line.quad
         val (ordered, isV) = sortPnts(quad)
         line.direction = if (isV) "v" else "h"
-        val strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic) ?: return
-        if (cfg.ignoreBubble in 1..50 && isIgnore(strip, cfg.ignoreBubble)) {
-            strip.recycle()  // 彩色/非氣泡 SFX 類文字 → 跳過
-            return
-        }
+        val strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic) ?: return false
         try {
+            if (checkIgnore && cfg.ignoreBubble in 1..50 && isIgnore(strip, cfg.ignoreBubble)) {
+                return true
+            }
             val (text, prob) = inferWithTerminalPunctuation(strip, isV)
             if (prob >= cfg.minProb) line.text = text  // 低信心誤讀 → 丟
+            return false
         } finally {
             strip.recycle()
         }

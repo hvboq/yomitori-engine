@@ -26,7 +26,7 @@ class OcrSafetyTest {
         val other = line(300f, 300f, "別の台詞")
         val regions = Grouping.group(listOf(read, unread, other))
         assertEquals(2, regions.size)
-        val candidates = completeOcrRegions(regions)
+        val candidates = selectOcrRegions(regions, emptySet()).ready
         assertEquals(listOf("別の台詞"), candidates.map { it.sourceText })
         val protected = regions.single { it.lines.contains(unread) }
         assertTrue(protected.lines.contains(read))
@@ -36,27 +36,26 @@ class OcrSafetyTest {
         assertEquals(2, protected.lines.size)
     }
 
-    @Test fun blankOrIntentionallyIgnoredLinesStayProtectedWithoutFailingBlankPages() {
+    @Test fun blankLinesStayExplicitlyPendingRatherThanBecomingCompletedBlankPages() {
         val regions = Grouping.group(listOf(line(20f, 20f, ""), line(300f, 300f, " \n")))
-        assertTrue(completeOcrRegions(regions).isEmpty())
+        val selection = selectOcrRegions(regions, emptySet())
+        assertTrue(selection.ready.isEmpty())
+        assertEquals(regions.toSet(), selection.pending)
         assertTrue(regions.all { it.preserveOriginal })
-        assertTrue(completeOcrRegions(emptyList()).isEmpty())
+        assertTrue(selectOcrRegions(emptyList(), emptySet()).pending.isEmpty())
     }
 
     @Test fun fullyRecognizedMultilineGroupKeepsExistingConcatenation() {
         val regions = Grouping.group(listOf(line(20f, 20f, "上"), line(20f, 65f, "下")))
-        assertEquals(listOf("上下"), completeOcrRegions(regions).map { it.sourceText })
+        assertEquals(listOf("上下"), selectOcrRegions(regions, emptySet()).ready.map { it.sourceText })
     }
 
-    @Test fun partiallyReadPageWithoutAnyCompleteRegionFailsInsteadOfBecomingOcrEmpty() {
+    @Test fun partiallyReadPageWithoutAnyCompleteRegionRemainsPendingInsteadOfBecomingOcrEmpty() {
         val regions = Grouping.group(listOf(line(20f, 20f, "読める"), line(20f, 65f, "")))
         assertEquals(1, regions.size)
-        try {
-            completeOcrRegions(regions)
-            fail("A partly read page must stay retryable")
-        } catch (expected: IllegalStateException) {
-            assertTrue(expected.message.orEmpty().startsWith("incomplete OCR:"))
-        }
+        val selection = selectOcrRegions(regions, emptySet())
+        assertTrue(selection.ready.isEmpty())
+        assertEquals(regions.toSet(), selection.pending)
         assertTrue(regions.single().preserveOriginal)
         assertEquals("読める", regions.single().sourceText)
     }
