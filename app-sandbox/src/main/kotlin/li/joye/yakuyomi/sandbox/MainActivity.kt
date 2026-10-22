@@ -1421,18 +1421,34 @@ class MainActivity : AppCompatActivity() {
                 val page = loadAssetBitmap(imgPath)
                 log("LLM key：${keyLabel()}")
                 log("▶ 跨頁吞吐測試（同一圖·併發 D=1→5·需連網翻譯·去字=$methodLabel）— $imgPath")
-                Yakuyomi.create(models, alphabet, apiKey(), cfg, tf).use { engine ->
-                    engine.translatePage(page) // 熱身（載模型/暖快取），不計時
-                    log("  熱身完成，開始 D 掃描（每頁＝總時間/D；D 併發同時翻同一圖）")
-                    for (d in 1..5) {
-                        val t0 = System.currentTimeMillis()
-                        val results = (1..d).map { async { engine.translatePage(page) } }.awaitAll()
-                        val total = System.currentTimeMillis() - t0
-                        val ok = results.count { it is PageResult.Translated }
-                        val wall = results.filterIsInstance<PageResult.Translated>().joinToString(",") { "${it.stats.wallMs}" }
-                        log("  併發 $d：總 ${"%.1f".format(total / 1000.0)}s｜每頁 ${"%.2f".format(total / 1000.0 / d)}s｜成功 $ok/$d｜各頁wall=[$wall]ms")
+                try {
+                    Yakuyomi.create(models, alphabet, apiKey(), cfg, tf).use { engine ->
+                        recycleBenchResult(engine.translatePage(page)) // warm-up is not displayed
+                        log("  熱身完成，開始 D 掃描（每頁＝總時間/D；D 併發同時翻同一圖）")
+                        for (d in 1..5) {
+                            val t0 = System.currentTimeMillis()
+                            val results = kotlinx.coroutines.coroutineScope {
+                                (1..d).map {
+                                    async {
+                                        val result = engine.translatePage(page)
+                                        try {
+                                            (result is PageResult.Translated) to (result as? PageResult.Translated)?.stats?.wallMs
+                                        } finally {
+                                            // Each child owns its result, including when a sibling fails.
+                                            recycleBenchResult(result)
+                                        }
+                                    }
+                                }.awaitAll()
+                            } // Finish or cancel/join every child before closing the engine or input.
+                            val total = System.currentTimeMillis() - t0
+                            val ok = results.count { it.first }
+                            val wall = results.mapNotNull { it.second }.joinToString(",")
+                            log("  併發 $d：總 ${"%.1f".format(total / 1000.0)}s｜每頁 ${"%.2f".format(total / 1000.0 / d)}s｜成功 $ok/$d｜各頁wall=[$wall]ms")
+                        }
+                        log("— 看點：① 每頁隨 D 下降＝跨頁重疊有效；平的＝CPU 飽和/session 序列化。② 崩或成功數<D＝共用引擎併發不安全→真做要每頁分 session 或加鎖。")
                     }
-                    log("— 看點：① 每頁隨 D 下降＝跨頁重疊有效；平的＝CPU 飽和/session 序列化。② 崩或成功數<D＝共用引擎併發不安全→真做要每頁分 session 或加鎖。")
+                } finally {
+                    page.recycle()
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "跨頁測試失敗", t)
@@ -1447,6 +1463,16 @@ class MainActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) { updateButtons() }
             }
         }
+    }
+
+    private fun recycleBenchResult(result: PageResult) {
+        val bitmaps = when (result) {
+            is PageResult.Translated -> listOfNotNull(result.page, result.analysis?.mask)
+            is PageResult.Partial -> listOf(result.page, result.analysis.mask)
+            is PageResult.Skipped -> listOfNotNull(result.analysis?.mask)
+            is PageResult.Failed -> emptyList()
+        }
+        bitmaps.distinct().forEach { if (!it.isRecycled) it.recycle() }
     }
 
     private fun ensureNcnnPair(tree: DocumentFile, key: String): String? {
