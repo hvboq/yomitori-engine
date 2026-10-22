@@ -94,7 +94,11 @@ class Pipeline(
             ocr.recognize(page, lines)
             currentCoroutineContext().ensureActive()
             val regions = Grouping.group(lines)
-            val textRegions = regions.filter { it.sourceText.isNotBlank() }
+            // A nonempty concatenation can still contain an unread line. Protect that entire
+            // group, including its recognized text, rather than erase text absent from the request.
+            // If none are complete despite recognized text, the selector throws at stage "ocr"
+            // so chapter resume retries this page instead of marking it OCR-empty/done.
+            val textRegions = completeOcrRegions(regions)
             val ocrMs = System.currentTimeMillis() - tOcr
             if (textRegions.isEmpty()) {
                 return@coroutineScope PageResult.Skipped("OCR empty", PageStats(lines.size, regions.size, 0, detectMs, ocrMs, 0, 0, 0))

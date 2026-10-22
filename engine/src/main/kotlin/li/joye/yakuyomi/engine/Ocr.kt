@@ -199,15 +199,12 @@ class Ocr(
 
     /**
      * 一條 → (text, prob)。T=floor(W/4)−1（backbone 下採樣，parity 逐寬驗過），PE 用共用正弦表的前 T 列；JNI 回每時步
-     * argmax+logp，這裡收合。T 超過表長（W>8196px 的字條）＝模型自己的 max_len 也裝不下 → 當空讀。
+     * argmax+logp，這裡收合。超過模型 max_len 必須失敗，不能當空讀而把未翻頁標記完成。
      */
     private fun infer(x: Chw): Pair<String, Float> {
+        checkedOcrInputWidth(x.w, 0)
         val t = x.w / 4 - 1
         if (t < 1) return "" to 0f
-        if (t > PE_ROWS) {
-            Log.w(TAG, "OCR 字條太寬（W=${x.w} → T=$t > $PE_ROWS），略過")
-            return "" to 0f
-        }
         val idx = IntArray(t)
         val logp = FloatArray(t)
         val rc = NcnnBackend.ocrCtc(ncnnHandle, x.chw, x.w, x.h, PE, t, idx, logp, serialize = threads > 1)
@@ -284,6 +281,9 @@ class Ocr(
             w = max(th, 2)
             h = max((th * ratio).roundToInt(), 2)
         }
+        // Vertical rotation makes h the strip width. Reject before bitmap/warp allocation;
+        // shrinking an overlong strip would silently discard recognition detail.
+        checkedOcrInputWidth(if (isV) h else w, if (isV) 32 else PAD_MARGIN)
 
         val src = floatArrayOf(
             pts[0].x, pts[0].y, pts[1].x, pts[1].y,
@@ -438,7 +438,7 @@ class Ocr(
     private fun stripToChwWithMargin(strip: Bitmap, rightMargin: Int): Chw {
         val sw = strip.width
         val h = strip.height
-        val w = sw + rightMargin // White CTC tail context; source pixels and sharpening are unchanged.
+        val w = checkedOcrInputWidth(sw, rightMargin)
         val px = IntArray(sw * h)
         strip.getPixels(px, 0, sw, 0, 0, sw, h)
         if (cfg.ocrUnsharp) unsharp(px, sw, h) // 銳化：抵銷縮放模糊、救回漏讀小假名（見 [unsharp]、OcrConfig.ocrUnsharp）
@@ -508,7 +508,7 @@ class Ocr(
         private const val BLANK = 0
         private const val PAD_MARGIN = 16  // 每條右側白邊：讓 CTC 有 context、不截尾字
         private const val D_MODEL = 320   // transformer 寬度（PE 列寬）
-        private const val PE_ROWS = 2048  // 上游 PositionalEncoding(max_len=2048)；共用表一次算好（2.6MB）
+        private const val PE_ROWS = OCR_MAX_TIME_STEPS // 上游 PositionalEncoding(max_len=2048)
         private const val MIXED_SUFFIX = "_mixed.ncnn.param"
 
         /** 共用的正弦位置表（[PE_ROWS]×[D_MODEL]，模型第二個輸入 `in1` 的來源），第一次用到才算。 */
