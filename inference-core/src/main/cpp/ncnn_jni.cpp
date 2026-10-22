@@ -4,12 +4,30 @@
 #include <android/log.h>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include "allocator.h"
 #include "net.h"
 #include "cpu.h"
 #include "layer.h"
 #include "layer_type.h"
 
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "yakuyomi_ncnn", __VA_ARGS__)
+
+// Net's default local pools retain the high-water marks of every page/strip until model teardown.
+// Reuse allocations within one forward, then release them. Each concurrent OCR call owns its pools.
+// Declare this BEFORE every Mat/Extractor so their references die before the allocators.
+struct ForwardPools {
+    ncnn::PoolAllocator blobs;
+    ncnn::PoolAllocator workspace;
+    ForwardPools() {
+        blobs.set_size_compare_ratio(0.f);
+        workspace.set_size_compare_ratio(0.f);
+    }
+    void configure(ncnn::Extractor& extractor) {
+        extractor.set_blob_allocator(&blobs);
+        extractor.set_workspace_allocator(&workspace);
+    }
+};
 
 // 載 .param/.bin 進 net；失敗 delete 並回 0。
 static jlong loadNet(JNIEnv* env, ncnn::Net* net, jstring paramPath, jstring binPath) {
@@ -32,7 +50,9 @@ static jlong loadNet(JNIEnv* env, ncnn::Net* net, jstring paramPath, jstring bin
 extern "C" JNIEXPORT jlong JNICALL
 Java_li_joye_yakuyomi_engine_NcnnBackend_createNetNative(
         JNIEnv* env, jobject, jstring paramPath, jstring binPath) {
-    return loadNet(env, new ncnn::Net(), paramPath, binPath);
+    ncnn::Net* net = new ncnn::Net();
+    net->opt.use_local_pool_allocator = false;
+    return loadNet(env, net, paramPath, binPath);
 }
 
 // createNet 加選項：numThreads（>0 才設；OCR 逐條並發時設 1——SimpleOMP 對 num_threads==1 的 parallel region 走 inline、
@@ -42,6 +62,7 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_li_joye_yakuyomi_engine_NcnnBackend_createNetExNative(
         JNIEnv* env, jobject, jstring paramPath, jstring binPath, jint numThreads, jboolean fp16Storage, jboolean fp16Arith) {
     ncnn::Net* net = new ncnn::Net();
+    net->opt.use_local_pool_allocator = false;
     if (numThreads > 0) net->opt.num_threads = numThreads;
     if (!fp16Storage) {
         net->opt.use_fp16_packed = false;
@@ -101,6 +122,8 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_detectDbnetNative(
     if (!handle) return -1;
     ncnn::Net* net = (ncnn::Net*) handle;
 
+    ForwardPools pools;
+
     size_t area = (size_t) inW * inH;
     jfloat* in = env->GetFloatArrayElements(chw, nullptr);
     ncnn::Mat inMat(inW, inH, 3);   // 矩形（resize_aspect pad256）：繞開正方形 832-992 crash 帶
@@ -111,10 +134,10 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_detectDbnetNative(
 
     ncnn::Mat db, mask;
     ncnn::Extractor ex = net->create_extractor();
+    pools.configure(ex);
     ex.input("in0", inMat);
     ex.extract("out0", db);
     ex.extract("out1", mask);
-    LOGW("dbnet in=%dx%d out0=%dx%dx%d out1=%dx%dx%d", inW, inH, db.w, db.h, db.c, mask.w, mask.h, mask.c);
 
     // ★ 防越界：db 緩衝＝2*inW*inH、mask 緩衝＝inW*inH（全解析上限，因 mask 半/全解析平台不定）。超出回負碼（變 exception 不 crash）。
     if ((size_t) db.c * db.w * db.h > 2 * area || (size_t) mask.w * mask.h > area) {
@@ -145,29 +168,35 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_inpaintAotNative(
         jfloatArray img, jfloatArray mask, jint s, jfloatArray outArr) {
     if (!handle) return -1;
     ncnn::Net* net = (ncnn::Net*) handle;
+    if (s <= 0) return -2;
+    const size_t area = (size_t) s * s;
+    if (area > (size_t) std::numeric_limits<jsize>::max() / 3 ||
+        (size_t) env->GetArrayLength(img) != 3 * area ||
+        (size_t) env->GetArrayLength(mask) != area ||
+        (size_t) env->GetArrayLength(outArr) != 3 * area) return -2;
 
-    jfloat* pi = env->GetFloatArrayElements(img, nullptr);
-    jfloat* pm = env->GetFloatArrayElements(mask, nullptr);
+    ForwardPools pools;
     ncnn::Mat imgMat(s, s, 3);
-    for (int c = 0; c < 3; c++) {
-        memcpy(imgMat.channel(c), pi + (size_t) c * s * s, sizeof(float) * s * s);
-    }
     ncnn::Mat maskMat(s, s, 1);
-    memcpy(maskMat.channel(0), pm, sizeof(float) * s * s);
-    env->ReleaseFloatArrayElements(img, pi, JNI_ABORT);
-    env->ReleaseFloatArrayElements(mask, pm, JNI_ABORT);
+    if (imgMat.empty() || maskMat.empty()) return -100;
+    // Copy directly to the native tensors: GetFloatArrayElements may allocate another full copy.
+    for (int c = 0; c < 3; c++) {
+        env->GetFloatArrayRegion(img, (jsize) (c * area), (jsize) area, imgMat.channel(c));
+        if (env->ExceptionCheck()) return -100;
+    }
+    env->GetFloatArrayRegion(mask, 0, (jsize) area, maskMat.channel(0));
+    if (env->ExceptionCheck()) return -100;
 
     ncnn::Mat out;
     ncnn::Extractor ex = net->create_extractor();
-    ex.input("in0", imgMat);
-    ex.input("in1", maskMat);
-    ex.extract("out0", out);
+    pools.configure(ex);
+    if (ex.input("in0", imgMat) != 0 || ex.input("in1", maskMat) != 0 || ex.extract("out0", out) != 0) return -3;
+    if (out.dims != 3 || out.w != s || out.h != s || out.c != 3 || out.elempack != 1 || out.elemsize != 4) return -4;
 
-    jfloat* o = env->GetFloatArrayElements(outArr, nullptr);
     for (int c = 0; c < 3; c++) {
-        memcpy(o + (size_t) c * s * s, out.channel(c), sizeof(float) * s * s);
+        env->SetFloatArrayRegion(outArr, (jsize) (c * area), (jsize) area, out.channel(c));
+        if (env->ExceptionCheck()) return -100;
     }
-    env->ReleaseFloatArrayElements(outArr, o, 0);
     return 0;
 }
 
@@ -181,6 +210,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_extractNative(
         jobjectArray outNames, jobjectArray outs) {
     if (!handle) return -1;
     ncnn::Net* net = (ncnn::Net*) handle;
+    ForwardPools pools;
 
     size_t area = (size_t) inW * inH;
     jfloat* in = env->GetFloatArrayElements(chw, nullptr);
@@ -191,6 +221,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_extractNative(
     env->ReleaseFloatArrayElements(chw, in, JNI_ABORT);
 
     ncnn::Extractor ex = net->create_extractor();
+    pools.configure(ex);
     ex.input("in0", inMat);
     int n = env->GetArrayLength(outNames);
     for (int i = 0; i < n; i++) {
@@ -235,6 +266,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcNative(
         jintArray idxOut, jfloatArray logpOut) {
     if (!handle) return -1;
     ncnn::Net* net = (ncnn::Net*) handle;
+    ForwardPools pools;
     if (env->GetArrayLength(idxOut) < t || env->GetArrayLength(logpOut) < t) return -2;
 
     size_t area = (size_t) w * h;
@@ -253,6 +285,7 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcNative(
 
     ncnn::Mat out;
     ncnn::Extractor ex = net->create_extractor();
+    pools.configure(ex);
     ex.input("in0", inMat);
     ex.input("in1", peMat);
     if (ex.extract("out0", out) != 0) return -3;

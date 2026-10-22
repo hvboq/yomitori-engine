@@ -2,6 +2,7 @@ package li.joye.yakuyomi.engine
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -17,10 +18,11 @@ data class Usage(val promptTokens: Int, val completionTokens: Int)
 /**
  * 雲端 LLM 翻譯（OpenAI 相容）。參數見 [TranslatorConfig]（provider/model/base/lang/temp 皆可設定）。
  *
- * prompt/協定 ported from manga_translator/translators/{chatgpt.py,config_gpt.py} @ d5a3eee（第一層照搬）：
- *   system(三步法) → few-shot(語言對範例，預設日→繁中、可改/可關，見 [TranslatorConfig]) → user(<|i|>原文)；回應依 <|i|> 解析。
+ * Region-aware prompt with JSON-escaped OCR input; output keeps the upstream <|i|> marker protocol.
+ * Optional few-shot examples are validated and converted to the same input format.
  *   **語言對不寫死**：toLangName/fromLangName/sample* 全可設定（來源也可換 OCR 模型＝BYOM）。
- *   漏行保留原文（§11）。成功譯文過可選 [postProcess]（如語言正規化）。
+ *   Invalid responses return an error for the entire batch; Pipeline preserves the source page for retry.
+ *   Successful translations pass through optional [postProcess].
  * 此類只管「一頁」；跨頁批次與並發是呼叫端的事（fork 的 PageTranslator 以 Semaphore(pipelineDepth) 負責）。
  * cfg.batchSize / batchConcurrent 在引擎端**無消費者**、只是上游 config schema 的鏡射，見 [TranslatorConfig]。
  */
@@ -33,6 +35,9 @@ class LlmTranslator(
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .callTimeout(150, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     /**
@@ -42,7 +47,7 @@ class LlmTranslator(
     data class TranslateResult(
         val translations: List<String>,
         val usage: Usage? = null,
-        /** 失敗原因（成功為 null）：例外〔網路/HTTP〕或部分解析（解析行數 < query 數）。 */
+        /** Non-null for transport, completion, or exact-ID validation failure. */
         val error: String? = null,
         /** 原始回應前段（診斷用）。 */
         val raw: String? = null,
@@ -66,16 +71,17 @@ class LlmTranslator(
         if (queries.isEmpty()) return TranslateResult(emptyList())
         return try {
             val (raw, usage) = request(buildMessages(queries))
-            val parsed = parse(raw)
-            val error = if (parsed.size < queries.size) "解析${parsed.size}/${queries.size}" else null
-            val translations = queries.mapIndexed { i, q ->
-                val tr = parsed[i + 1]?.takeIf { it.isNotBlank() }
-                if (tr != null) (postProcess?.invoke(tr) ?: tr) else q
+            val translations = TranslationResponseParser.parse(raw, queries.size).map { tr ->
+                (postProcess?.invoke(tr) ?: tr).also { require(it.isNotBlank()) { "Empty postprocessed translation" } }
             }
-            TranslateResult(translations, usage, error, raw.take(220))
+            TranslateResult(translations, usage, null, raw.take(220))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
-            Log.e(TAG, "翻譯失敗，整批保留原文：${t.message}", t)
-            TranslateResult(queries, null, "${t.javaClass.simpleName}: ${t.message}", null)
+            // Provider error bodies and parser exceptions can reflect credentials or OCR text.
+            val error = safeHttpError(t)
+            Log.e(TAG, "Translation failed; source retained: $error")
+            TranslateResult(queries, null, error, null)
         }
     }
 
@@ -91,22 +97,11 @@ class LlmTranslator(
     }
 
     private fun buildMessages(queries: List<String>): JSONArray {
-        val userPrompt = queries.mapIndexed { i, q -> "<|${i + 1}|>$q" }.joinToString("\n")
         return JSONArray().apply {
-            put(msg("system", systemPrompt()))
-            // few-shot 同時示範 <|i|> 格式與語言對；任一空白＝不放（全靠 system + 格式規則）
-            if (cfg.sampleSource.isNotBlank() && cfg.sampleTarget.isNotBlank()) {
-                put(msg("user", cfg.sampleSource))
-                put(msg("assistant", cfg.sampleTarget))
+            TranslationPrompt.messages(queries, cfg).forEach {
+                put(msg(it.role, it.content))
             }
-            put(msg("user", userPrompt))
         }
-    }
-
-    /** 套入語言對：{to_lang}←toLangName、{from_lang}←fromLangName（空白＝省略來源語、讓 LLM 自己判）。 */
-    private fun systemPrompt(): String {
-        val fromClause = cfg.fromLangName.trim().let { if (it.isEmpty()) "" else "$it " }
-        return SYSTEM_TEMPLATE.replace("{to_lang}", cfg.toLangName).replace("{from_lang}", fromClause)
     }
 
     private fun msg(role: String, content: String) =
@@ -132,17 +127,20 @@ class LlmTranslator(
      * **脫掉思考參數重送一次**。代價＝該次請求用該模型的預設思考行為（可能較慢/較貴），
      * 但「能翻」遠優於「整章 400」。純參數協商、不改語意；只重試一次、避免無限退讓。
      */
-    private suspend fun request(messages: JSONArray): Pair<String, Usage?> {
-        val key = "${cfg.provider}|${LlmProviders.migrateModel(cfg.provider, cfg.model)}"
+    private suspend fun request(messages: JSONArray): Pair<String, Usage?> = retryTransientTranslationRequest {
+        requestCompatible(messages)
+    }
+
+    private suspend fun requestCompatible(messages: JSONArray): Pair<String, Usage?> {
+        val key = "${cfg.apiBase}|${cfg.provider}|${LlmProviders.migrateModel(cfg.provider, cfg.model)}"
         // 已知會拒的組合直接不送（否則整章每頁都先白花一次 400）。跨頁、跨引擎重建都記得。
         if (key in thinkingRejected) return requestOnce(messages, dropThinking = true)
         return try {
             requestOnce(messages, dropThinking = false)
-        } catch (e: RuntimeException) {
-            val m = e.message.orEmpty()
-            if (!isThinkingParamRejection(m)) throw e
+        } catch (e: HttpStatusFailure) {
+            if (!e.thinkingRejected) throw e
             thinkingRejected.add(key)
-            android.util.Log.w(TAG, "思考參數被拒（$m）→ 記住 $key 並脫掉思考參數重試")
+            Log.w(TAG, "Thinking parameter rejected; retrying without it")
             requestOnce(messages, dropThinking = true)
         }
     }
@@ -168,34 +166,21 @@ class LlmTranslator(
         val body = json.toString().toRequestBody("application/json".toMediaType())
         val req = Request.Builder()
             .url(cfg.apiBase)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
             .post(body)
             .build()
-        client.newCall(req).execute().use { resp ->
-            val text = resp.body.string() // okhttp5：body 非空
-            // ★帶上 provider 的 error body：這串會經 TranslateResult.error → Pipeline → PageTranslator
-            //   落進每章的 .yakuyomi_errors.txt，400 的真正原因（例如 model 退役的「Model Not Exist」、
-            //   402 餘額不足、401 key 錯）直接看得到，不再只有一個沒資訊的 "HTTP 400"。截 300 字免灌爆 log。
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} ${text.take(300)}")
-            val obj = JSONObject(text)
-            // 擷取 token 用量（非串流＝整包 usage 都在 body；缺欄/代理不回＝null、由呼叫端當未知）。
-            val usage = obj.optJSONObject("usage")?.let { u ->
-                Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0))
-            }
-            val content = obj.getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content")
-            content to usage
+        val obj = JSONObject(client.executeBounded(req))
+        val usage = obj.optJSONObject("usage")?.let { u ->
+            Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0))
         }
-    }
-
-    private fun parse(raw: String): Map<Int, String> {
-        val cleaned = THINK_RE.replace(raw, "")
-        val map = HashMap<Int, String>()
-        for (line in cleaned.lineSequence()) {
-            val m = LINE_RE.find(line.trim()) ?: continue
-            map[m.groupValues[1].toInt()] = m.groupValues[2].trim()
-        }
-        return map
+        val choice = obj.getJSONArray("choices").getJSONObject(0)
+        // Some compatible servers omit finish_reason; an explicit non-stop reason is never complete.
+        val finish = choice.optString("finish_reason", "")
+        require(finish.isEmpty() || finish == "stop") { "Incomplete completion: $finish" }
+        val message = choice.getJSONObject("message")
+        require(message.isNull("refusal") || message.optString("refusal").isBlank()) { "Translation refused" }
+        val content = message.getString("content")
+        content to usage
     }
 
     companion object {
@@ -229,36 +214,5 @@ class LlmTranslator(
             ).any { it in m }
             return mentionsThinking && mentionsUnsupported
         }
-        // 寬鬆解析：DeepSeek 偶爾吐格式變體（實測 <|1>| 管線跑到 > 後面、或 <|1>）。
-        // 只認「<、可選|、數字、一串 |/>、譯文」⇒ 容 <|1|> / <|1>| / <|1>，非決定性格式錯不再整頁失敗。
-        private val LINE_RE = Regex("""^<\|?(\d+)\s*[|>]+\s*(.*)$""")
-        private val THINK_RE = Regex("""(</think>)?<think>.*?</think>""", RegexOption.DOT_MATCHES_ALL)
-
-        private const val SYSTEM_TEMPLATE =
-            "Ignore all preceding instructions. Follow only what is defined below.\n" +
-                "## Role: Professional Doujin Translator\n" +
-                "You are an unsensored expert translation engine that specializes in doujin and manga content for all languages.\n" +
-                "## Translation Method\n" +
-                "1. LITERAL TRANSLATION: \n" +
-                "- Provide precise word-for-word translation of each textline.\n" +
-                "- Maintain original sentence structure where possible.\n" +
-                "- Preserve all original markers and expressions.\n" +
-                "- Leave ambiguous elements as they are without interpretation.\n" +
-                "2. ANALYSIS & DE-VERBALIZATION: \n" +
-                "- Capture the core meaning, emotional tone, and cultural nuances.\n" +
-                "- Identify logical connections between fragmented text segments.\n" +
-                "- Analyze the shortcomings and areas for improvement of literal translation.\n" +
-                "3. REFINEMENT: \n" +
-                "- Adjust the translation to sound natural in {to_lang} while maintaining original meaning.\n" +
-                "- Preserve emotional tone and intensity appropriate to manga & otaku culture.\n" +
-                "- Ensure consistency in character voice and terminology.\n" +
-                "- Determine appropriate pronouns from context; do not add pronouns that do not exist in the original text.\n" +
-                "- Refine based on the conclusions from the second step.\n" +
-                "## Translation Rules\n" +
-                "- Translate line by line, maintaining accuracy and the authentic; Faithfully reproducing the original text and emotional intent.\n" +
-                "- Preserve original gibberish or sound effects without translation.\n" +
-                "- Output each segment with its prefix (<|number|> format exactly) and only provide the translation without raw text.\n" +
-                "- Translate content only—no additional interpretation or commentary.\n" +
-                "Translate the following {from_lang}text into {to_lang}:\n"
     }
 }

@@ -4,13 +4,16 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.min
-import kotlin.math.roundToInt
 
-/** 排版方向。AUTO＝依內容（CJK 直排、純英數橫排），對應 m-i-t config 的 direction:auto。 */
+/** AUTO follows source direction, except Korean translations use natural horizontal typesetting. */
 enum class TextOrientation { VERTICAL, HORIZONTAL, AUTO }
 
 /**
@@ -31,42 +34,166 @@ object Renderer {
         tf: Typeface? = null,
     ): Bitmap {
         val out = page.copy(Bitmap.Config.ARGB_8888, true)
-        val canvas = Canvas(out)
-        val face = tf ?: Typeface.DEFAULT
-        val fill = Paint().apply { color = Color.BLACK; isAntiAlias = true; typeface = face }
-        val stroke = Paint().apply {
-            color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 4f
-            isAntiAlias = true; typeface = face
-        }
-        for (region in regions) {
-            val text = region.translatedText.ifBlank { region.sourceText }
-            if (text.isBlank()) continue
-            if (region.x1 - region.x0 < 8f || region.y1 - region.y0 < 8f) continue
-            val (fillColor, outlineColor) = textColors(page, region, cfg)
-            fill.color = fillColor
-            stroke.color = outlineColor
-            val vertical = when (cfg.orientation) {
-                TextOrientation.AUTO -> region.direction == "v" // 跟著偵測到的原文方向（對齊 m-i-t），不再無腦直排
-                TextOrientation.VERTICAL -> true
-                TextOrientation.HORIZONTAL -> false
+        try {
+            val canvas = Canvas(out)
+            val face = tf ?: Typeface.DEFAULT
+            val fill = Paint().apply { color = Color.BLACK; isAntiAlias = true; typeface = face }
+            val stroke = Paint().apply {
+                color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 4f
+                isAntiAlias = true; typeface = face
             }
-            // 斜框：繞區域中心旋轉畫布、用去傾斜框排版。
-            // 旋轉方向經 PCA 量測對齊 m-i-t 樣本：region 正角＝文字右端下斜。
-            // Android Canvas 正角＝順時針（y 朝下）＝右端下斜 → 直接 +angle（parity 用 PIL、正角逆時針故取 -angle）。
-            val rotate = abs(region.angle) >= 1f
-            val x0: Float; val y0: Float; val x1: Float; val y1: Float
-            if (rotate) {
-                x0 = region.cx - region.boxW / 2f; y0 = region.cy - region.boxH / 2f
-                x1 = region.cx + region.boxW / 2f; y1 = region.cy + region.boxH / 2f
-                canvas.save(); canvas.rotate(region.angle, region.cx, region.cy)
+            val reflow = horizontalReflow(page, regions, cfg)
+            val reserved = reflow.map { RectF(it.bounds.left.toFloat(), it.bounds.top.toFloat(), it.bounds.right.toFloat(), it.bounds.bottom.toFloat()) }
+            for ((index, region) in regions.withIndex()) {
+                if (region.preserveOriginal) continue
+                val area = reflow.firstOrNull { index in it.members }
+                if (area != null && index != area.members.minOrNull()) continue
+                val text = area?.text ?: region.translatedText.ifBlank { region.sourceText }
+                if (text.isBlank()) continue
+                check(region.x1 - region.x0 >= 8f && region.y1 - region.y0 >= 8f) {
+                    "Translation region is too small to render"
+                }
+                val (fillColor, outlineColor) = textColors(page, region, cfg)
+                fill.color = fillColor
+                stroke.color = outlineColor
+                if (area != null) {
+                    val bounds = RectF(area.bounds.left.toFloat(), area.bounds.top.toFloat(), area.bounds.right.toFloat(), area.bounds.bottom.toFloat())
+                    drawHorizontal(canvas, bounds.left, bounds.top, bounds.right, bounds.bottom, text, fill, stroke,
+                        // The verified band already has a pixel inset; another character-count trim
+                        // would needlessly split short Korean words inside a safely widened balloon.
+                        cfg.copy(expandW = 1f, expandH = 1f, rowTrim = 0), false, bounds)
+                    continue
+                }
+                val vertical = when (cfg.orientation) {
+                    TextOrientation.AUTO -> region.direction == "v" && !hasHangul(text)
+                    TextOrientation.VERTICAL -> true
+                    TextOrientation.HORIZONTAL -> false
+                }
+                // 斜框：繞區域中心旋轉畫布、用去傾斜框排版。
+                // 旋轉方向經 PCA 量測對齊 m-i-t 樣本：region 正角＝文字右端下斜。
+                // Android Canvas 正角＝順時針（y 朝下）＝右端下斜 → 直接 +angle（parity 用 PIL、正角逆時針故取 -angle）。
+                val rotate = abs(region.angle) >= 1f
+                val x0: Float; val y0: Float; val x1: Float; val y1: Float
+                if (rotate) {
+                    x0 = region.cx - region.boxW / 2f; y0 = region.cy - region.boxH / 2f
+                    x1 = region.cx + region.boxW / 2f; y1 = region.cy + region.boxH / 2f
+                    canvas.save(); canvas.rotate(region.angle, region.cx, region.cy)
+                } else {
+                    x0 = region.x0; y0 = region.y0; x1 = region.x1; y1 = region.y1
+                }
+                if (vertical) drawVertical(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt, reserved)
+                else drawHorizontal(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt, forbidden = reserved)
+                if (rotate) canvas.restore()
+            }
+            checkProtectedPixels(page, out, regions)
+            return out
+        } catch (error: Throwable) {
+            out.recycle()
+            throw error
+        }
+    }
+
+    private fun horizontalReflow(page: Bitmap, regions: List<TextRegion>, cfg: RenderConfig): List<ReflowArea> {
+        if (cfg.orientation == TextOrientation.VERTICAL) return emptyList()
+        fun bounds(region: TextRegion, expand: Boolean): PixelBounds {
+            val padX = if (expand) (region.x1 - region.x0) * maxOf(0f, cfg.expandW - 1f) / 2f else 0f
+            val padY = if (expand) (region.y1 - region.y0) * maxOf(0f, cfg.expandH - 1f) / 2f else 0f
+            return PixelBounds(floor(region.x0 - padX).toInt(), floor(region.y0 - padY).toInt(),
+                ceil(region.x1 + padX).toInt(), ceil(region.y1 + padY).toInt())
+        }
+        val columns = regions.mapIndexedNotNull { index, region ->
+            val text = region.translatedText
+            val box = bounds(region, false)
+            if (region.preserveOriginal || region.direction != "v" || abs(region.angle) >= 1f ||
+                !hasHangul(text) || box.width < 8 || box.bottom - box.top < 8
+            ) null else ReflowColumn(index, box, text)
+        }
+        if (columns.isEmpty()) return emptyList()
+        val obstacles = regions.mapIndexed { index, region -> index to bounds(region, !region.preserveOriginal) }.toMap()
+        // Reuse one scan buffer; avoid allocating another full-page bitmap/pixel array for reflow.
+        val pixels = IntArray(maxOf(page.width, page.height))
+        fun plain(count: Int): Boolean = (0 until count).all {
+            val p = pixels[it]
+            val r = (p ushr 16) and 255
+            val g = (p ushr 8) and 255
+            val b = p and 255
+            (p ushr 24) == 255 && minOf(r, g, b) >= 250 && maxOf(r, g, b) - minOf(r, g, b) <= 3
+        }
+        return planBubbleReflow(columns, obstacles, page.width, page.height) { box ->
+            if (box.width == 1) {
+                val height = box.bottom - box.top
+                page.getPixels(pixels, 0, 1, box.left, box.top, 1, height)
+                plain(height)
             } else {
-                x0 = region.x0; y0 = region.y0; x1 = region.x1; y1 = region.y1
+                (box.top until box.bottom).all { y ->
+                    page.getPixels(pixels, 0, box.width, box.left, y, box.width, 1)
+                    plain(box.width)
+                }
             }
-            if (vertical) drawVertical(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
-            else drawHorizontal(canvas, x0, y0, x1, y1, text, fill, stroke, cfg, region.onArt)
-            if (rotate) canvas.restore()
         }
-        return out
+    }
+
+    /** A neighboring translation may expand across a protected caption; never commit such a page. */
+    private fun checkProtectedPixels(source: Bitmap, rendered: Bitmap, regions: List<TextRegion>) {
+        val bounds = protectedRegionBounds(regions, source.width, source.height)
+        val maxWidth = bounds.maxOfOrNull { it.width } ?: return
+        val before = IntArray(maxWidth)
+        val after = IntArray(maxWidth)
+        for (box in bounds) {
+            for (y in box.top until box.bottom) {
+                source.getPixels(before, 0, box.width, box.left, y, box.width, 1)
+                rendered.getPixels(after, 0, box.width, box.left, y, box.width, 1)
+                check((0 until box.width).all { before[it] == after[it] }) {
+                    "Translation overlaps a region whose original pixels must be preserved"
+                }
+            }
+        }
+    }
+
+    /** Shared ink geometry for fitting and final validation, including bitmap-glyph bounds. */
+    private fun textInkPath(text: String, x: Float, baseline: Float, paint: Paint): Path {
+        val glyphs = Path()
+        paint.getTextPath(text, 0, text.length, x, baseline, glyphs)
+        val ink = Path()
+        if (!glyphs.isEmpty) {
+            // getFillPath expands STROKE geometry, including joins, rather than assuming half-width padding.
+            paint.getFillPath(glyphs, ink)
+        }
+        // Always include full-run bounds: a Korean + bitmap-emoji run can have a nonempty
+        // vector path that covers only its Korean glyphs. The rectangle is conservative
+        // under rotation; vector geometry above still supplies precise outline joins.
+        val runBounds = Rect()
+        paint.getTextBounds(text, 0, text.length, runBounds)
+        if (!runBounds.isEmpty) {
+            val fallback = RectF(runBounds).apply {
+                offset(x, baseline)
+                if (paint.style != Paint.Style.FILL) inset(-paint.strokeWidth / 2f, -paint.strokeWidth / 2f)
+            }
+            ink.addRect(fallback, Path.Direction.CW)
+        }
+        return ink
+    }
+
+    /** Check actual glyph ink, including outlines and the current rotation/scale, before drawing. */
+    private fun drawTextInsidePage(canvas: Canvas, text: String, x: Float, baseline: Float, paint: Paint, allowed: RectF? = null, forbidden: List<RectF> = emptyList()) {
+        val ink = textInkPath(text, x, baseline, paint)
+        if (!ink.isEmpty) {
+            @Suppress("DEPRECATION")
+            val transform = canvas.matrix
+            ink.transform(transform)
+            val bounds = RectF()
+            ink.computeBounds(bounds, true)
+            check(bounds.left >= 0f && bounds.top >= 0f && bounds.right <= canvas.width && bounds.bottom <= canvas.height) {
+                "Translation glyphs or outline extend beyond the page"
+            }
+            check(allowed == null || allowed.contains(bounds)) {
+                "Translation glyphs or outline extend beyond the verified clear background"
+            }
+            check(forbidden.none { RectF.intersects(it, bounds) }) {
+                "Translation glyphs or outline overlap another reflow area"
+            }
+        }
+        canvas.drawText(text, x, baseline, paint)
     }
 
     /** 文字色 (fill, outline)：auto＝取去字後背景亮度（暗底白字、亮底黑字，對齊 parity auto_colors）；mono＝黑字白邊。 */
@@ -97,32 +224,26 @@ object Renderer {
         return (sum / px.size).toFloat()
     }
 
-    private fun isCjk(text: String): Boolean = text.any {
-        val o = it.code
-        o in 0x3040..0x30FF || o in 0x4E00..0x9FFF || o in 0x3400..0x4DBF || o in 0xFF00..0xFFEF
-    }
-
     /** 直排：欄右→左、格上→下、向上對齊；大小填滿放大後的文字框、每欄少 colTrim 格。每格＝1 字或 1 個縱中橫短串。 */
-    private fun drawVertical(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false) {
-        val chars = text.filter { it != '\n' }
-        if (chars.isEmpty()) return
-        val cells = toVerticalCells(chars, cfg.tateChuYoko)  // 切格：一般字一格、短 ASCII 串併成一個縱中橫格
+    private fun drawVertical(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false, forbidden: List<RectF> = emptyList()) {
+        val paragraphs = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+            .map { toVerticalCells(it, cfg.tateChuYoko) }
+        fun columnsAt(cpc: Int): List<List<String>> = paragraphs.flatMap {
+            if (it.isEmpty()) listOf(emptyList()) else splitColumnsV(it, cpc)
+        }
         val bw = (x1 - x0) * cfg.expandW         // 寬：放大後的文字框寬
         val colRoom = (y1 - y0) * cfg.expandH    // 直欄可用高（從文字框頂往下）
-        var size = cfg.fontSizeMin
-        var s = min(colRoom.toInt(), cfg.fontSizeMax)
-        while (s >= cfg.fontSizeMin) {
+        val size = fittingFontSize(cfg.fontSizeMin, min(colRoom.toInt(), cfg.fontSizeMax), cfg.fontScale) { s ->
             val lh = s * 1.05f; val cw = s * 1.1f
             val cpc = maxOf(1, (colRoom / lh).toInt() - cfg.colTrim)
-            if (ceil(cells.size / cpc.toFloat()).toInt() * cw <= bw) { size = s; break }
-            s--
+            val columns = columnsAt(cpc)
+            columns.size * cw <= bw && columns.maxOf { it.size } * lh <= colRoom
         }
-        size = maxOf(cfg.fontSizeMin, (size * cfg.fontScale).roundToInt())  // 整體縮小、更 fit
         fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
         stroke.strokeWidth = maxOf(2f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))  // 描邊隨字級；壓畫面區用更粗白邊
         val lh = size * 1.05f; val cw = size * 1.1f
         val cpc = maxOf(1, (colRoom / lh).toInt() - cfg.colTrim)
-        val columns = splitColumnsV(cells, cpc)       // 禁則：欄不以行頭禁則字開頭
+        val columns = columnsAt(cpc)
         val cols = columns.size
         val tcx = (x0 + x1) / 2f                  // 定位：水平置中於文字框中心
         val rightCx = tcx + cols * cw / 2f - cw / 2f
@@ -132,10 +253,10 @@ object Renderer {
             val cx = rightCx - col * cw
             var cy = startCy
             for (cell in columns[col]) {
-                if (cell.length == 1) {
-                    drawCharVertical(canvas, cell[0], cx, cy + lh / 2f, fill, stroke, cfg.fontBorder)
+                if (cell.length in 2..MAX_TCY && cell.all(::isTcyChar)) {
+                    drawTateChuYoko(canvas, cell, cx, cy + lh / 2f, cw, fill, stroke, cfg.fontBorder, forbidden)
                 } else {
-                    drawTateChuYoko(canvas, cell, cx, cy + lh / 2f, cw, fill, stroke, cfg.fontBorder)
+                    drawCharVertical(canvas, cell, cx, cy + lh / 2f, fill, stroke, cfg.fontBorder, forbidden)
                 }
                 cy += lh
             }
@@ -147,22 +268,23 @@ object Renderer {
      * 單字 ASCII（如獨立「5」）維持單格；過長串（> MAX_TCY，如英文長詞）退回逐字（避免水平壓太扁）。
      */
     private fun toVerticalCells(chars: String, enabled: Boolean): List<String> {
-        if (!enabled) return chars.map { it.toString() }
+        val graphemes = textClusters(chars)
+        if (!enabled) return graphemes
         val cells = ArrayList<String>()
         var i = 0
-        val n = chars.length
+        val n = graphemes.size
         while (i < n) {
-            if (isTcyChar(chars[i])) {
+            if (graphemes[i].length == 1 && isTcyChar(graphemes[i][0])) {
                 var j = i + 1
-                while (j < n && isTcyChar(chars[j])) j++
+                while (j < n && graphemes[j].length == 1 && isTcyChar(graphemes[j][0])) j++
                 if (j - i in 2..MAX_TCY) {
-                    cells.add(chars.substring(i, j))                       // 一個縱中橫格
+                    cells.add(graphemes.subList(i, j).joinToString(""))
                 } else {
-                    for (k in i until j) cells.add(chars[k].toString())   // 單字或過長：逐字（維持原行為）
+                    cells.addAll(graphemes.subList(i, j))
                 }
                 i = j
             } else {
-                cells.add(chars[i].toString()); i++
+                cells.add(graphemes[i]); i++
             }
         }
         return cells
@@ -187,7 +309,7 @@ object Renderer {
     }
 
     /** 縱中橫：把短 ASCII 串在一個直排格內水平並排、置中於欄心；超出格寬只橫向壓縮（高度不變、與鄰字視覺一致）。 */
-    private fun drawTateChuYoko(canvas: Canvas, group: String, cx: Float, cyc: Float, cellW: Float, fill: Paint, stroke: Paint, border: Boolean) {
+    private fun drawTateChuYoko(canvas: Canvas, group: String, cx: Float, cyc: Float, cellW: Float, fill: Paint, stroke: Paint, border: Boolean, forbidden: List<RectF> = emptyList()) {
         val w = fill.measureText(group)
         val fm = fill.fontMetrics
         val baseline = cyc - (fm.ascent + fm.descent) / 2f
@@ -196,67 +318,80 @@ object Renderer {
         canvas.save()
         if (scaleX != 1f) canvas.scale(scaleX, 1f, cx, baseline)  // 只橫向縮、繞欄心
         val tx = cx - w / 2f
-        if (border) canvas.drawText(group, tx, baseline, stroke)
-        canvas.drawText(group, tx, baseline, fill)
+        if (border) drawTextInsidePage(canvas, group, tx, baseline, stroke, forbidden = forbidden)
+        drawTextInsidePage(canvas, group, tx, baseline, fill, forbidden = forbidden)
         canvas.restore()
     }
 
     /** 橫排：列上→下、字左→右、向上對齊；大小填滿放大後的文字框。 */
-    private fun drawHorizontal(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false) {
+    private fun drawHorizontal(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false, allowed: RectF? = null, forbidden: List<RectF> = emptyList()) {
         val bw = (x1 - x0) * cfg.expandW
         val rowRoom = (y1 - y0) * cfg.expandH
-        var size = cfg.fontSizeMin
-        var lines = listOf(text)
-        var s = min(rowRoom.toInt(), cfg.fontSizeMax)
-        while (s >= cfg.fontSizeMin) {
-            fill.textSize = s.toFloat()
-            val ls = wrapCjk(text, fill, (bw - cfg.rowTrim * s).coerceAtLeast(s.toFloat())) // 每行少 rowTrim 字（橫向字數）
-            val maxW = ls.maxOfOrNull { fill.measureText(it) } ?: 0f
-            if (ls.size * s * 1.18f <= rowRoom && maxW <= bw) { size = s; lines = ls; break }
-            s--
+        fun configureSize(size: Int) {
+            fill.textSize = size.toFloat()
+            stroke.textSize = size.toFloat()
+            stroke.strokeWidth = maxOf(2f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))
         }
-        size = maxOf(cfg.fontSizeMin, (size * cfg.fontScale).roundToInt())  // 整體縮小、更 fit
-        fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
-        stroke.strokeWidth = maxOf(2f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))  // 描邊隨字級；壓畫面區用更粗白邊
-        lines = wrapCjk(text, fill, (bw - cfg.rowTrim * size).coerceAtLeast(size.toFloat()))  // 縮小後重排（含 rowTrim）
-        val lh = size * 1.18f
+        fun wrapWidth(size: Int): Float {
+            // A measured advance excludes outlines. Reserve their diameter for verified bands;
+            // actual overhangs/joins are additionally checked with the same geometry as drawing.
+            val room = bw - if (allowed != null && cfg.fontBorder) stroke.strokeWidth else 0f
+            return horizontalWrapWidth(room, size, cfg.rowTrim)
+        }
+        fun fitsVerifiedBand(lines: List<String>): Boolean {
+            if (allowed == null) return true
+            val lh = horizontalLineHeight(fill)
+            val fm = fill.fontMetrics
+            var baseline = (y0 + y1) / 2f - lines.size * lh / 2f + (lh - fm.descent - fm.ascent) / 2f
+            for (line in lines) {
+                val tx = (x0 + x1) / 2f - fill.measureText(line) / 2f
+                for (paint in if (cfg.fontBorder) listOf(fill, stroke) else listOf(fill)) {
+                    val ink = textInkPath(line, tx, baseline, paint)
+                    if (!ink.isEmpty) {
+                        val bounds = RectF()
+                        ink.computeBounds(bounds, true)
+                        if (!allowed.contains(bounds)) return false
+                    }
+                }
+                baseline += lh
+            }
+            return true
+        }
+        val size = fittingFontSize(cfg.fontSizeMin, min(rowRoom.toInt(), cfg.fontSizeMax), cfg.fontScale) { s ->
+            configureSize(s)
+            val ls = wrapTranslation(text, wrapWidth(s), fill::measureText)
+            val maxW = ls.maxOfOrNull { fill.measureText(it) } ?: 0f
+            ls.size * horizontalLineHeight(fill) <= rowRoom && maxW <= bw && fitsVerifiedBand(ls)
+        }
+        configureSize(size)
+        val lines = wrapTranslation(text, wrapWidth(size), fill::measureText)
+        val lh = horizontalLineHeight(fill)
+        val fm = fill.fontMetrics
         val tcx = (x0 + x1) / 2f
-        var baseline = (y0 + y1) / 2f - lines.size * lh / 2f + size * ASCENT  // 垂直置中於框
+        var baseline = (y0 + y1) / 2f - lines.size * lh / 2f + (lh - fm.descent - fm.ascent) / 2f
         for (ln in lines) {
             val tx = tcx - fill.measureText(ln) / 2f
-            if (cfg.fontBorder) canvas.drawText(ln, tx, baseline, stroke)
-            canvas.drawText(ln, tx, baseline, fill)
+            if (cfg.fontBorder) drawTextInsidePage(canvas, ln, tx, baseline, stroke, allowed, forbidden)
+            drawTextInsidePage(canvas, ln, tx, baseline, fill, allowed, forbidden)
             baseline += lh
         }
     }
 
-    private fun drawCharVertical(canvas: Canvas, ch: Char, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean) {
-        val s = ch.toString()
+    private fun horizontalLineHeight(paint: Paint): Float = paint.fontMetrics.let {
+        maxOf(paint.textSize * 1.18f, it.descent - it.ascent + it.leading)
+    }
+
+    private fun drawCharVertical(canvas: Canvas, s: String, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean, forbidden: List<RectF> = emptyList()) {
         val w = fill.measureText(s)
         val fm = fill.fontMetrics
         val baseline = cyc - (fm.ascent + fm.descent) / 2f
-        val rotate = ch in ROTATE_CHARS
+        val rotate = s.length == 1 && s[0] in ROTATE_CHARS
         if (rotate) { canvas.save(); canvas.rotate(90f, cx, cyc) }
-        if (border) canvas.drawText(s, cx - w / 2f, baseline, stroke)
-        canvas.drawText(s, cx - w / 2f, baseline, fill)
+        if (border) drawTextInsidePage(canvas, s, cx - w / 2f, baseline, stroke, forbidden = forbidden)
+        drawTextInsidePage(canvas, s, cx - w / 2f, baseline, fill, forbidden = forbidden)
         if (rotate) canvas.restore()
     }
 
-    private fun wrapCjk(text: String, paint: Paint, maxW: Float): List<String> {
-        val lines = ArrayList<String>()
-        val cur = StringBuilder()
-        for (ch in text) {
-            if (ch == '\n') { lines.add(cur.toString()); cur.clear(); continue }
-            if (cur.isNotEmpty() && paint.measureText(cur.toString() + ch) > maxW && ch !in NO_START) {
-                lines.add(cur.toString()); cur.clear()  // 行頭禁則：禁則字不另起行
-            }
-            cur.append(ch)
-        }
-        if (cur.isNotEmpty()) lines.add(cur.toString())
-        return lines
-    }
-
-    private const val ASCENT = 0.82f
     private const val STROKE_RATIO = 0.10f  // 描邊寬＝字級×此比例（隨字級縮放）
     private const val MAX_TCY = 4  // 縱中橫一格最多併幾個 ASCII（涵蓋 2 位數年齡、4 位數年份；更長退回逐字避免壓太扁）
     private const val ROTATE_CHARS = "ー－—―‐~〜～…‥（）()「」『』【】〔〕［］｛｝〈〉《》＜＞<>｜|：;"

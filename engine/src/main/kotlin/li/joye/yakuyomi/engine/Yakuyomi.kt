@@ -29,7 +29,7 @@ object Yakuyomi {
      *
      * @param models   三顆模型的本機路徑（見 [ModelSet]；用 [ModelSet.resolve] 從檔名比對）。
      * @param alphabet OCR 字元表（48px CTC 解碼用；通常由引擎 assets 載入後傳入）。
-     * @param apiKey   翻譯 LLM 的 API key；**null/空白＝不翻譯**（只跑偵測/OCR/去字，純除錯）。
+     * @param apiKey   翻譯 LLM 的 API key；null＝不翻譯；空字串允許無認證的自訂伺服器。
      * @param config   引擎設定（全可調，預設見各 `*Config`）。
      * @param typeface 算繪字型；null＝系統預設 CJK。
      * @return 可 `use { }` 的 [TranslationEngine]；其 [TranslationEngine.close] 會釋放三顆模型的 native session。
@@ -44,15 +44,18 @@ object Yakuyomi {
         // 三顆模型（偵測／OCR／去字）全 NCNN（產品 arm64、NCNN 必在；ORT 已整個從引擎拔除、LaMa 退役）。
         check(NcnnBackend.available) { "NCNN 原生庫未載入（arm64 應可用）" }
         EngineTrace.log("create.detector")
-        val detector = Detector(models.detectorNcnn ?: error("需 NCNN 偵測模型（.param）"), config.detector)
-        EngineTrace.log("create.ocr")
-        val ocr = Ocr(models.ocr, alphabet, config.ocr)
-        // 去字兩門別（boxfill/aot）皆用同一顆 NCNN AOT 模型（boxfill 只平塗不跑它、但仍要載得起來）。
-        EngineTrace.log("create.inpainter")
-        val inpainter = Inpainter(models.aotInpainterNcnn ?: error("需 NCNN AOT 去字模型（.param）"), config.inpainter)
-        val translator = apiKey?.takeIf { it.isNotBlank() }?.let { LlmTranslator(it, config.translator) }
-        EngineTrace.log("create.done")
-        return Pipeline(detector, ocr, translator, inpainter, config, typeface)
+        return ConstructionResources().use { resources ->
+            val detector = resources.own(Detector(models.detectorNcnn ?: error("需 NCNN 偵測模型（.param）"), config.detector))
+            EngineTrace.log("create.ocr")
+            val ocr = resources.own(Ocr(models.ocr, alphabet, config.ocr))
+            // 去字兩門別（boxfill/aot）皆用同一顆 NCNN AOT 模型（boxfill 只平塗不跑它、但仍要載得起來）。
+            EngineTrace.log("create.inpainter")
+            val inpainter = resources.own(Inpainter(models.aotInpainterNcnn ?: error("需 NCNN AOT 去字模型（.param）"), config.inpainter))
+            // null explicitly disables translation; an empty key supports unauthenticated local servers.
+            val translator = apiKey?.let { LlmTranslator(it, config.translator) }
+            EngineTrace.log("create.done")
+            Pipeline(detector, ocr, translator, inpainter, config, typeface).also { resources.transfer() }
+        }
     }
 
     /** 這顆 CPU 有 fp16 storage/arithmetic（arm82 asimdhp）——決定 OCR 能不能用混合精度 param（見 [Ocr]、[OcrConfig.ncnnMixed]）。 */

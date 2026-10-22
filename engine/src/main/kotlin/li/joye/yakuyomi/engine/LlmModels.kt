@@ -1,8 +1,10 @@
 package li.joye.yakuyomi.engine
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -19,7 +21,7 @@ data class ModelInfo(val id: String, val name: String)
  *
  * 兩種來源（[ModelSource]）：
  *  - OPENAI：`GET {modelsUrl}` 帶 `Authorization: Bearer` → `data[].id`（涵蓋 11+ OpenAI 相容 provider）。
- *  - GEMINI：`GET {modelsUrl}?key=` → `models[]` 濾 `generateContent` → name 去 `models/` 前綴。
+ *  - GEMINI：`GET {modelsUrl}` with `x-goog-api-key` → `models[]` 濾 `generateContent` → name 去 `models/` 前綴。
  */
 object LlmModels {
 
@@ -28,6 +30,9 @@ object LlmModels {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     /**
@@ -50,7 +55,7 @@ object LlmModels {
     suspend fun list(modelsUrl: String, source: ModelSource, apiKey: String): List<ModelInfo> =
         withContext(Dispatchers.IO) {
             lastError = null
-            if (source == ModelSource.NONE || modelsUrl.isBlank() || apiKey.isBlank()) {
+            if (source == ModelSource.NONE || modelsUrl.isBlank()) {
                 return@withContext emptyList()
             }
             try {
@@ -59,54 +64,50 @@ object LlmModels {
                     ModelSource.GEMINI -> fetchGemini(modelsUrl, apiKey)
                     ModelSource.NONE -> emptyList()
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) {
                 // 例外照舊吞掉（回空清單＝退回手動輸入、不擋使用者），但原因留在 [lastError] 供 UI 顯示。
-                lastError = "${t.javaClass.simpleName}: ${t.message}"
+                lastError = safeHttpError(t)
                 Log.w(TAG, "列模型失敗（退回手動輸入）：$lastError")
                 emptyList()
             }
         }
 
     /** OpenAI 相容：`data[].id`。 */
-    private fun fetchOpenAI(url: String, apiKey: String): List<ModelInfo> {
+    private suspend fun fetchOpenAI(url: String, apiKey: String): List<ModelInfo> {
         val req = Request.Builder()
             .url(url)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
-            val text = resp.body.string() // okhttp5：body 非空
-            // 帶上 error body（截 300 字）：401 key 錯 / 404 端點不對 / 402 餘額，原因會傳到 [lastError]。
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} ${text.take(300)}")
-            val arr = JSONObject(text).getJSONArray("data")
-            return (0 until arr.length())
-                .map { arr.getJSONObject(it).getString("id") }
-                .map { ModelInfo(it, it) }
-                .sortedBy { it.id }
-        }
+        val text = client.executeBounded(req)
+        val arr = JSONObject(text).getJSONArray("data")
+        return (0 until arr.length())
+            .map { arr.getJSONObject(it).getString("id") }
+            .map { ModelInfo(it, it) }
+            .sortedBy { it.id }
     }
 
     /** Gemini native：`models[]` 濾 `generateContent`、name 去 `models/`。 */
-    private fun fetchGemini(url: String, apiKey: String): List<ModelInfo> {
-        val sep = if (url.contains("?")) "&" else "?"
-        val full = "$url${sep}key=$apiKey&pageSize=1000"
-        val req = Request.Builder().url(full).get().build()
-        client.newCall(req).execute().use { resp ->
-            val text = resp.body.string()
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} ${text.take(300)}")
-            val obj = JSONObject(text)
-            if (!obj.has("models")) return emptyList()
-            val arr = obj.getJSONArray("models")
-            val out = ArrayList<ModelInfo>(arr.length())
-            for (i in 0 until arr.length()) {
-                val m = arr.getJSONObject(i)
-                val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
-                val supportsChat = (0 until methods.length()).any { methods.getString(it) == "generateContent" }
-                if (!supportsChat) continue
-                val name = m.getString("name").substringAfterLast('/')
-                out.add(ModelInfo(name, name))
-            }
-            return out.sortedBy { it.id }
+    private suspend fun fetchGemini(url: String, apiKey: String): List<ModelInfo> {
+        val full = url.toHttpUrl().newBuilder().setQueryParameter("pageSize", "1000").build()
+        val req = Request.Builder().url(full)
+            .apply { if (apiKey.isNotBlank()) header("x-goog-api-key", apiKey) }
+            .get().build()
+        val text = client.executeBounded(req)
+        val obj = JSONObject(text)
+        if (!obj.has("models")) return emptyList()
+        val arr = obj.getJSONArray("models")
+        val out = ArrayList<ModelInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val m = arr.getJSONObject(i)
+            val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
+            val supportsChat = (0 until methods.length()).any { methods.getString(it) == "generateContent" }
+            if (!supportsChat) continue
+            val name = m.getString("name").substringAfterLast('/')
+            out.add(ModelInfo(name, name))
         }
+        return out.sortedBy { it.id }
     }
 }

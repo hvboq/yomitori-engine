@@ -9,6 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlin.math.abs
@@ -97,7 +99,7 @@ class Ocr(
     }
 
     /**
-     * 對每條文字行做 OCR，就地填入 direction 與 text。每條右側加 [PAD_MARGIN] 白邊（見 [stripToChw]）讓 CTC 不截尾字。
+     * 對每條文字行做 OCR，就地填入 direction 與 text。右側白邊：橫書 [PAD_MARGIN]、旋轉後直書 32px，避免 CTC 截尾字。
      * [OcrConfig.concurrent]＝true：多行並發（小圖塊吃不滿 intra-op→改單緒、並發填核，見 init）；false：逐行序列（現狀）。
      * 批次 padding 已否決（寬度差→padding 浪費）；此處是「並發」（零 padding），與批次不同。
      */
@@ -132,7 +134,8 @@ class Ocr(
     }
 
     /** 單行 OCR：裁切→前處理→CTC→填 text。thread-safe：只寫自己的 line、JNI forward 可並發（1 緒 Net 不進全域鎖）、其餘皆 local/唯讀。 */
-    private fun recognizeOne(page: Bitmap, line: TextLine, bicubic: Boolean) {
+    private suspend fun recognizeOne(page: Bitmap, line: TextLine, bicubic: Boolean) {
+        currentCoroutineContext().ensureActive()
         // ★ 先外擴、再 sortPnts：sortPnts 定的點序是 warp 要的，擴完才排才不會亂序（擴張本身不改直/橫書判定）。
         val quad = if (cfg.stripPad > 0) expandQuad(line.quad, cfg.stripPad, page.width, page.height) else line.quad
         val (ordered, isV) = sortPnts(quad)
@@ -143,13 +146,52 @@ class Ocr(
             return
         }
         try {
-            val (text, prob) = infer(stripToChw(strip))
+            val (text, prob) = inferWithTerminalPunctuation(strip, isV)
             if (prob >= cfg.minProb) line.text = text  // 低信心誤讀 → 丟
-        } catch (t: Throwable) {
-            Log.w(TAG, "OCR 單行失敗：${t.message}")
         } finally {
             strip.recycle()
         }
+    }
+
+    /**
+     * A small full stop can become an extra kana (or disappear) despite near-certain body tokens;
+     * averaging CTC probabilities hides that weak terminal token. Only a detached, lower white
+     * ring supplies punctuation evidence. Re-read its body and require exact prefix agreement,
+     * so changing crop width cannot silently change a real は/ば/ぱ or any other body character.
+     * Vertical/art/clipped/ambiguous marks retain the original model result.
+     */
+    private suspend fun inferWithTerminalPunctuation(strip: Bitmap, isVertical: Boolean): Pair<String, Float> {
+        currentCoroutineContext().ensureActive()
+        // The rotated vertical strip needs more trailing CTC context: a real seven-kana line
+        // lost its final い with 16px despite p>0.999, and retained it with 32px. This adds only
+        // white tensor columns, never source pixels or inferred characters. Horizontal stays 16px.
+        val original = infer(if (isVertical) stripToChwWithMargin(strip, 32) else stripToChw(strip))
+        currentCoroutineContext().ensureActive()
+        if (isVertical || original.first.isEmpty() || original.first.endsWith("。") || original.second < cfg.minProb) {
+            return original
+        }
+        val pixels = IntArray(strip.width * strip.height)
+        strip.getPixels(pixels, 0, strip.width, 0, 0, strip.width, strip.height)
+        val circle = OcrTerminalPunctuation.findCircle(pixels, strip.width, strip.height) ?: return original
+        val bodyStrip = if (circle.bodyEnd < strip.width) {
+            Bitmap.createBitmap(strip, 0, 0, circle.bodyEnd, strip.height)
+        } else {
+            // No column-wide cut: neighbouring glyphs may share the full stop's x coordinates.
+            Bitmap.createBitmap(
+                OcrTerminalPunctuation.withoutCircle(pixels, circle), strip.width, strip.height, Bitmap.Config.ARGB_8888,
+            )
+        }
+        val body = try {
+            currentCoroutineContext().ensureActive()
+            infer(stripToChw(bodyStrip))
+        } finally {
+            bodyStrip.recycle()
+        }
+        currentCoroutineContext().ensureActive()
+        if (body.second < cfg.minProb) return original
+        val corrected = OcrTerminalPunctuation.reconcile(original.first, body.first) ?: return original
+        EngineTrace.log("ocr.terminal-circle recovered width=${strip.width} bodyEnd=${circle.bodyEnd}")
+        return corrected to minOf(original.second, body.second)
     }
 
     /** 前處理好的一條：[chw]=[3,h,w]。 */
@@ -391,10 +433,12 @@ class Ocr(
         }
     }
 
-    private fun stripToChw(strip: Bitmap): Chw {
+    private fun stripToChw(strip: Bitmap): Chw = stripToChwWithMargin(strip, PAD_MARGIN)
+
+    private fun stripToChwWithMargin(strip: Bitmap, rightMargin: Int): Chw {
         val sw = strip.width
         val h = strip.height
-        val w = sw + PAD_MARGIN // 右側白邊：避免 CTC 截掉尾字（坂→坂本、ねえね→ねえねえ）
+        val w = sw + rightMargin // White CTC tail context; source pixels and sharpening are unchanged.
         val px = IntArray(sw * h)
         strip.getPixels(px, 0, sw, 0, 0, sw, h)
         if (cfg.ocrUnsharp) unsharp(px, sw, h) // 銳化：抵銷縮放模糊、救回漏讀小假名（見 [unsharp]、OcrConfig.ocrUnsharp）

@@ -38,28 +38,44 @@ class Inpainter(
         val w = page.width
         val h = page.height
         val result = page.copy(Bitmap.Config.ARGB_8888, true)
-        // seg 細筆畫遮罩 ∩ 保留區 bbox（外擴 bboxPad）再膨脹：只動筆畫、限制在翻譯過的區（SFX/未譯留原圖，§11）。
-        val maskPx = buildSegMask(regions, textMask, w, h)
+        var transferred = false
+        try {
+            // seg 細筆畫遮罩 ∩ 保留區 bbox（外擴 bboxPad）再膨脹：只動筆畫、限制在翻譯過的區（SFX/未譯留原圖，§11）。
+            val maskPx = buildSegMask(regions, textMask, w, h)
 
-        if (cfg.method == "boxfill") {
-            // 逐區平塗背景色：白泡乾淨無殘留、忙碌區是平色塊（要品質用 aot）。
-            val px = IntArray(w * h); result.getPixels(px, 0, w, 0, 0, w, h)
-            val tightPx = IntArray(w * h); textMask.getPixels(tightPx, 0, w, 0, 0, w, h)
-            for (r in regions) {
-                val s = bgStats(px, tightPx, r, w, h)
-                r.onArt = false; r.dbgStd = s.std; r.dbgWhite = s.meanLum // dbg 值給 sandbox 去背比較標框
-                flatFill(result, maskPx, r, s.color, cfg.bboxPad, w, h)
+            if (cfg.method == "boxfill") {
+                // 逐區平塗背景色：白泡乾淨無殘留、忙碌區是平色塊（要品質用 aot）。
+                val px = IntArray(w * h); result.getPixels(px, 0, w, 0, 0, w, h)
+                val tightPx = IntArray(w * h); textMask.getPixels(tightPx, 0, w, 0, 0, w, h)
+                for (r in regions.filterNot { it.preserveOriginal }) {
+                    val s = bgStats(px, tightPx, r, w, h)
+                    r.onArt = false; r.dbgStd = s.std; r.dbgWhite = s.meanLum // dbg 值給 sandbox 去背比較標框
+                    flatFill(result, maskPx, r, s.color, cfg.bboxPad, w, h)
+                }
+                transferred = true
+                return@coroutineScope result
             }
-            return@coroutineScope result
-        }
 
-        // aot（預設）：全區都跑 AOT-GAN 整頁重建；標 onArt 讓 Renderer 給黑字粗白邊。
-        regions.forEach { it.onArt = true }
-        val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        maskBmp.setPixels(maskPx, 0, w, 0, 0, w, h)
-        runWholeAot(page, maskBmp, w, h)?.let { compositePixels(result, maskPx, it) }
-        maskBmp.recycle()
-        result
+            // aot（預設）：全區都跑 AOT-GAN 整頁重建；標 onArt 讓 Renderer 給黑字粗白邊。
+            regions.filterNot { it.preserveOriginal }.forEach { it.onArt = true }
+            val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                maskBmp.setPixels(maskPx, 0, w, 0, 0, w, h)
+                val reconstructed = runWholeAot(page, maskBmp, w, h)
+                try {
+                    compositePixels(result, maskPx, reconstructed)
+                } finally {
+                    reconstructed.recycle()
+                }
+                transferred = true
+                result
+            } finally {
+                maskBmp.recycle()
+            }
+        } finally {
+            // Includes mask creation, background analysis and boxfill failures, not only native AOT.
+            if (!transferred) result.recycle()
+        }
     }
 
     /**
@@ -73,7 +89,7 @@ class Inpainter(
         val page = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
-            runWholeAot(page, mask, w, h)
+            runWholeAot(page, mask, w, h).recycle()
         } catch (t: Throwable) {
             Log.w(TAG, "去字暖機失敗：${t.message}")
         } finally {
@@ -86,7 +102,15 @@ class Inpainter(
     fun buildMask(page: Bitmap, regions: List<TextRegion>, textMask: Bitmap): Bitmap {
         val w = page.width; val h = page.height
         val maskPx = buildSegMask(regions, textMask, w, h)
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(maskPx, 0, w, 0, 0, w, h) }
+        val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        var transferred = false
+        return try {
+            mask.setPixels(maskPx, 0, w, 0, 0, w, h)
+            transferred = true
+            mask
+        } finally {
+            if (!transferred) mask.recycle()
+        }
     }
 
     /**
@@ -96,20 +120,32 @@ class Inpainter(
     private fun buildSegMask(regions: List<TextRegion>, textMask: Bitmap, w: Int, h: Int): IntArray {
         val pad = cfg.bboxPad
         val allow = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        Canvas(allow).apply {
-            drawColor(Color.BLACK)
-            val p = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL }
-            for (region in regions) drawRect(region.x0 - pad, region.y0 - pad, region.x1 + pad, region.y1 + pad, p)
+        val mask = try {
+            Canvas(allow).apply {
+                drawColor(Color.BLACK)
+                val p = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL }
+                for (region in regions.filterNot { it.preserveOriginal }) {
+                    drawRect(region.x0 - pad, region.y0 - pad, region.x1 + pad, region.y1 + pad, p)
+                }
+            }
+            IntArray(w * h).also { allow.getPixels(it, 0, w, 0, 0, w, h) }
+        } finally {
+            allow.recycle()
         }
-        val mask = IntArray(w * h)
-        allow.getPixels(mask, 0, w, 0, 0, w, h)
-        allow.recycle()
-        val seg = IntArray(w * h)
-        textMask.getPixels(seg, 0, w, 0, 0, w, h)
-        for (i in mask.indices) {
-            mask[i] = if ((mask[i] and 0xFF) > 127 && (seg[i] and 0xFF) > 127) Color.WHITE else Color.BLACK
+        // Bound scratch memory while amortizing Bitmap JNI calls over several rows.
+        val seg = IntArray(w * minOf(BITMAP_CHUNK_ROWS, h))
+        for (y in 0 until h step BITMAP_CHUNK_ROWS) {
+            val rows = minOf(BITMAP_CHUNK_ROWS, h - y)
+            textMask.getPixels(seg, 0, w, 0, y, w, rows)
+            val offset = y * w
+            for (j in 0 until w * rows) {
+                val i = offset + j
+                mask[i] = if ((mask[i] and 0xFF) > 127 && (seg[j] and 0xFF) > 127) Color.WHITE else Color.BLACK
+            }
         }
         dilate(mask, w, h, (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1))
+        // Padding and dilation may otherwise eat a nearby excluded caption or SFX.
+        clearProtectedMask(mask, w, protectedRegionBounds(regions, w, h))
         return mask
     }
 
@@ -147,23 +183,25 @@ class Inpainter(
         val y1 = region.y1.toInt().coerceIn(y0 + 1, h)
         val bw = x1 - x0; val bh = y1 - y0
         val qmBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-        Canvas(qmBmp).apply {
-            drawColor(Color.BLACK)
-            val p = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL }
-            for (line in region.lines) {
-                val q = line.quad
-                if (q.size < 4) continue
-                val path = android.graphics.Path().apply {
-                    moveTo(q[0].x - x0, q[0].y - y0)
-                    for (i in 1..3) lineTo(q[i].x - x0, q[i].y - y0)
-                    close()
+        val qm = try {
+            Canvas(qmBmp).apply {
+                drawColor(Color.BLACK)
+                val p = Paint().apply { color = Color.WHITE; style = Paint.Style.FILL }
+                for (line in region.lines) {
+                    val q = line.quad
+                    if (q.size < 4) continue
+                    val path = android.graphics.Path().apply {
+                        moveTo(q[0].x - x0, q[0].y - y0)
+                        for (i in 1..3) lineTo(q[i].x - x0, q[i].y - y0)
+                        close()
+                    }
+                    drawPath(path, p)
                 }
-                drawPath(path, p)
             }
+            IntArray(bw * bh).also { qmBmp.getPixels(it, 0, bw, 0, 0, bw, bh) }
+        } finally {
+            qmBmp.recycle()
         }
-        val qm = IntArray(bw * bh)
-        qmBmp.getPixels(qm, 0, bw, 0, 0, bw, bh)
-        qmBmp.recycle()
         var n = 0; var sl = 0.0; var sl2 = 0.0; var sr = 0L; var sg = 0L; var sb = 0L
         for (y in 0 until bh) {
             for (x in 0 until bw) {
@@ -199,34 +237,31 @@ class Inpainter(
         result.setPixels(sub, 0, bw, x0, y0, bw, bh)
     }
 
-    private class WinOut(val x0: Int, val y0: Int, val ww: Int, val wh: Int, val px: IntArray)
-
     /**
      * 整頁跑一次 NCNN AOT-GAN：整張縮到方形 [cfg.tileSize] → 推論 → 放回原尺寸。只讀 page/maskBmp ⇒ 併發安全。
      * NCNN net 固定方形輸入、同尺寸復用安全（跨尺寸 reuse 會崩，故一律整頁 tileSize）。
      */
-    private fun runWholeAot(page: Bitmap, maskBmp: Bitmap, w: Int, h: Int): WinOut? {
+    private fun runWholeAot(page: Bitmap, maskBmp: Bitmap, w: Int, h: Int): Bitmap {
         val t = cfg.tileSize
         val imgScaled = Bitmap.createScaledBitmap(page, t, t, true)
-        val maskScaled = Bitmap.createScaledBitmap(maskBmp, t, t, false)
+        var maskScaled: Bitmap? = null
         return try {
+            maskScaled = Bitmap.createScaledBitmap(maskBmp, t, t, false)
             val imgChw = aotImageChw(imgScaled, maskScaled, t)
             val maskArr = maskArr(maskScaled, t)
             val out = FloatArray(3 * t * t)
             val rc = NcnnBackend.inpaintAot(ncnnHandle, imgChw, maskArr, t, out)
             check(rc == 0) { "NCNN AOT 推論失敗 rc=$rc" }
             val resScaled = aotArrToBitmap(out, t)
-            val resWin = Bitmap.createScaledBitmap(resScaled, w, h, true)
-            val px = IntArray(w * h)
-            resWin.getPixels(px, 0, w, 0, 0, w, h)
-            if (resWin !== resScaled) resScaled.recycle()
-            resWin.recycle()
-            WinOut(0, 0, w, h, px)
-        } catch (t2: Throwable) {
-            Log.w(TAG, "AOT 去字失敗：${t2.message}"); null
+            var transferred = false
+            try {
+                Bitmap.createScaledBitmap(resScaled, w, h, true).also { transferred = it === resScaled }
+            } finally {
+                if (!transferred) resScaled.recycle()
+            }
         } finally {
             if (imgScaled !== page) imgScaled.recycle()
-            if (maskScaled !== maskBmp) maskScaled.recycle()
+            maskScaled?.takeIf { it !== maskBmp }?.recycle()
         }
     }
 
@@ -268,16 +303,19 @@ class Inpainter(
     }
 
     /** 把 AOT 輸出貼回 result，只換遮罩內像素（序列呼叫、寫入安全）。 */
-    private fun compositePixels(result: Bitmap, maskPx: IntArray, o: WinOut) {
+    private fun compositePixels(result: Bitmap, maskPx: IntArray, reconstructed: Bitmap) {
         val w = result.width
-        val cur = IntArray(o.ww * o.wh)
-        result.getPixels(cur, 0, o.ww, o.x0, o.y0, o.ww, o.wh)
-        for (y in 0 until o.wh) {
-            val maskRow = (o.y0 + y) * w + o.x0
-            val row = y * o.ww
-            for (x in 0 until o.ww) if ((maskPx[maskRow + x] and 0xFF) > 127) cur[row + x] = o.px[row + x]
+        val chunkSize = w * minOf(BITMAP_CHUNK_ROWS, result.height)
+        val cur = IntArray(chunkSize)
+        val replacement = IntArray(chunkSize)
+        for (y in 0 until result.height step BITMAP_CHUNK_ROWS) {
+            val rows = minOf(BITMAP_CHUNK_ROWS, result.height - y)
+            result.getPixels(cur, 0, w, 0, y, w, rows)
+            reconstructed.getPixels(replacement, 0, w, 0, y, w, rows)
+            val offset = y * w
+            for (i in 0 until w * rows) if ((maskPx[offset + i] and 0xFF) > 127) cur[i] = replacement[i]
+            result.setPixels(cur, 0, w, 0, y, w, rows)
         }
-        result.setPixels(cur, 0, o.ww, o.x0, o.y0, o.ww, o.wh)
     }
 
     override fun close() {
@@ -285,6 +323,7 @@ class Inpainter(
     }
 
     companion object {
+        private const val BITMAP_CHUNK_ROWS = 64
         private const val TAG = "Inpainter"
     }
 }

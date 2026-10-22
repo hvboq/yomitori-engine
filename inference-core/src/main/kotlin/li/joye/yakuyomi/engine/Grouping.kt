@@ -38,6 +38,9 @@ class TextRegion(
 ) {
     var translatedText: String = ""
 
+    /** OCR-empty or intentionally filtered region; its source pixels must survive removal and rendering. */
+    var preserveOriginal: Boolean = false
+
     /** 此區是否「壓在畫面上」(去字走 lama 重建，非乾淨白泡)。由 :engine 的 `Inpainter` 設、`Renderer` 據此給黑字粗白邊（busy 背景好讀）。 */
     var onArt: Boolean = false
 

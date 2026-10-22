@@ -30,7 +30,9 @@ internal object ImageOps {
         val inH = th + (mult - th % mult) % mult                    // pad 下到 256 倍數
 
         val scaled = Bitmap.createScaledBitmap(page, tw, th, true)
-        val canvas = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888) // pad 區＝黑(RGB0)
+        var canvas: Bitmap? = null
+        return try {
+        canvas = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888) // pad 區＝黑(RGB0)
         Canvas(canvas).drawBitmap(scaled, 0f, 0f, null)
 
         val area = inW * inH
@@ -45,9 +47,11 @@ internal object ImageOps {
             chw[area + i] = (((p shr 8) and 0xFF) / 127.5f) - 1f     // G → plane 1
             chw[2 * area + i] = ((p and 0xFF) / 127.5f) - 1f         // B → plane 2
         }
-        if (scaled !== page) scaled.recycle()
-        canvas.recycle()
-        return DetectorInputArray(chw, ratio, inW, inH)
+        DetectorInputArray(chw, ratio, inW, inH)
+        } finally {
+            if (scaled !== page) scaled.recycle()
+            canvas?.recycle()
+        }
     }
 
     // unsharp mask（separable Gaussian σ≈2 的 9-tap + amount，比照桌面 sharp960.py 的 GaussianBlur+addWeighted）。
@@ -56,24 +60,22 @@ internal object ImageOps {
 
     private fun unsharp(px: IntArray, stride: Int, nw: Int, nh: Int, amount: Float) {
         val rad = 4
+        // Channels are processed serially; retain just two scratch planes for the whole operation.
+        val orig = FloatArray(nw * nh)
+        val tmp = FloatArray(nw * nh)
         fun channel(shift: Int) {
-            val orig = FloatArray(nw * nh)
             for (y in 0 until nh) for (x in 0 until nw) orig[y * nw + x] = ((px[y * stride + x] shr shift) and 0xFF).toFloat()
-            val tmp = FloatArray(nw * nh)   // 水平 pass
             for (y in 0 until nh) for (x in 0 until nw) {
                 var s = 0f
                 for (k in -rad..rad) s += orig[y * nw + (x + k).coerceIn(0, nw - 1)] * GK[k + rad]
                 tmp[y * nw + x] = s
             }
-            val blur = FloatArray(nw * nh)  // 垂直 pass
             for (y in 0 until nh) for (x in 0 until nw) {
                 var s = 0f
                 for (k in -rad..rad) s += tmp[(y + k).coerceIn(0, nh - 1) * nw + x] * GK[k + rad]
-                blur[y * nw + x] = s
-            }
-            for (y in 0 until nh) for (x in 0 until nw) {   // out = orig + amount*(orig-blur)
+                // The vertical pass can commit directly; orig/tmp never read the modified pixels.
                 val i = y * nw + x
-                val v = (orig[i] + amount * (orig[i] - blur[i])).roundToInt().coerceIn(0, 255)
+                val v = (orig[i] + amount * (orig[i] - s)).roundToInt().coerceIn(0, 255)
                 val di = y * stride + x
                 px[di] = (px[di] and (0xFF shl shift).inv()) or (v shl shift)
             }
