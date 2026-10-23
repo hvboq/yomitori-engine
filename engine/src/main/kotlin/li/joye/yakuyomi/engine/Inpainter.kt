@@ -65,7 +65,14 @@ class Inpainter(
             val automatic = regions.filterNot { it.preserveOriginal }.mapNotNull { region ->
                 region.onArt = true
                 removalBounds(region, cfg.bboxPad.coerceAtLeast(0) + radius, w, h)?.let { bounds ->
-                    val background = flatBackground(page, textMask, bounds)
+                    val background = flatBackground(page, textMask, bounds) ?: run {
+                        // Padding may touch an edge although every pixel to remove has a complete
+                        // source collar. Keep prior evidence when valid; otherwise evaluate the
+                        // actual mask support with the same strict RGB/spatial requirements.
+                        activeMaskBounds(maskPx, w, bounds)?.takeIf { it != bounds }?.let { support ->
+                            flatBackground(page, textMask, support)
+                        }
+                    }
                     if (background != null) {
                         region.dbgStd = background.channelStd
                         region.dbgWhite = background.meanLum
@@ -207,6 +214,25 @@ class Inpainter(
             (ceil(region.y1).toInt() + pad).coerceIn(0, h),
         )
         return bounds.takeIf { it.left < it.right && it.top < it.bottom }
+    }
+
+    /** Read before any flat fill consumes the mask; candidate ownership/fill bounds stay unchanged. */
+    private fun activeMaskBounds(mask: IntArray, width: Int, within: PixelBounds): PixelBounds? {
+        var left = within.right
+        var top = within.bottom
+        var right = within.left
+        var bottom = within.top
+        for (y in within.top until within.bottom) {
+            val row = y * width
+            for (x in within.left until within.right) {
+                if ((mask[row + x] and 255) <= 127) continue
+                left = minOf(left, x)
+                top = minOf(top, y)
+                right = maxOf(right, x + 1)
+                bottom = maxOf(bottom, y + 1)
+            }
+        }
+        return if (left < right && top < bottom) PixelBounds(left, top, right, bottom) else null
     }
 
     /** Bounded row scratch: no additional page-sized RGB or tight-text IntArrays. */
