@@ -22,7 +22,10 @@ data class TranslationContext(val semanticFingerprint: String) {
                 TranslationPrompt.messages(emptyList(), config).flatMap { listOf(it.role, it.content) },
         )
 
-        /** Ordinary recovery/precision tuning preserves targets; the opt-in tail-selection policy differs. */
+        /**
+         * Ordinary recovery/precision tuning preserves targets; the horizontal selection policy differs.
+         * The one-argument helper retains its legacy contract. Actual OCR passes its explicit policy.
+         */
         fun forOcrPolicy(
             ignoreBubble: Int,
             horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.LEGACY_16,

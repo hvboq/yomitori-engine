@@ -20,7 +20,7 @@ data class EngineConfig(
     val render: RenderConfig = RenderConfig(),
 )
 
-/** Internal-engine opt-in for native holdout validation; no user setting enables it implicitly. */
+/** Horizontal tensor context; LEGACY_16 remains available for rollback and fixed comparisons. */
 enum class HorizontalOcrContextPolicy { LEGACY_16, GUARDED_32 }
 
 data class OcrConfig(
@@ -61,9 +61,9 @@ data class OcrConfig(
     // 只在 ncnnFp16Storage 開且 CPU 有 asimdhp 時生效（否則 mixed param 裡的 Cast 會把 fp32 讀成垃圾），Ocr 會自動退回原 param。
     // 真機 9 頁 242 行：mixed 241（唯一不同那行是真值錯）、全 fp16 219 → 預設開；A/B 想固定跑「全 fp16」時關掉。
     val ncnnMixed: Boolean = true,
-    // Default stays byte-compatible with the existing horizontal16 path. The candidate changes
-    // white tensor context only and retries16 once for an independently verified stemmed-ring tail.
-    val horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.LEGACY_16,
+    // Guarded32 is the default after paired native public-path validation. It changes only white
+    // tensor context, with bounded16 fallback for capacity or an independently verified stemmed ring.
+    val horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.GUARDED_32,
 )
 
 // 預設 few-shot（日→繁中）：示範 <|i|> 逐行格式。改語言對時連同 toLangName/fromLangName 一起換成對應譯文。

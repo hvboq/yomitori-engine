@@ -11,17 +11,41 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class OcrHorizontalContextPolicyTest {
-    @Test fun defaultsKeepLegacyAndDoNotInspectStemGeometry() = runBlocking {
-        assertEquals(HorizontalOcrContextPolicy.LEGACY_16, OcrConfig().horizontalContextPolicy)
+    @Test fun explicitLegacyKeepsItsPredictionAndDoesNotInspectStemGeometry() = runBlocking {
+        val config = OcrConfig(horizontalContextPolicy = HorizontalOcrContextPolicy.LEGACY_16)
         val calls = mutableListOf<Int>()
         val original = "原文ば。" to 0.99f
-        val actual = inferHorizontalOcrContext(OcrConfig().horizontalContextPolicy, 150, {
+        val actual = inferHorizontalOcrContext(config.horizontalContextPolicy, 150, {
             calls += it
             original
         }, { fail("Legacy policy must not acquire a new geometry gate"); false })
         assertSame(original, actual.result)
         assertEquals(16, actual.rightMargin)
         assertEquals(listOf(16), calls)
+    }
+
+    @Test fun productionDefaultsSelectGuarded32IncludingItsBoundedFallbacks() = runBlocking {
+        val policy = OcrConfig().horizontalContextPolicy
+        assertEquals(HorizontalOcrContextPolicy.GUARDED_32, policy)
+        assertEquals(policy, EngineConfig().ocr.horizontalContextPolicy)
+        val candidate = "本文。" to 0.99f
+        val legacy = "本文♪" to 0.8f
+        for ((width, ambiguous, expectedMargins) in listOf(
+            Triple(150, false, listOf(32)),
+            Triple(150, true, listOf(32, 16)),
+            Triple(8183, true, listOf(16)),
+        )) {
+            val calls = mutableListOf<Int>()
+            var geometryCalls = 0
+            val actual = inferHorizontalOcrContext(policy, width, {
+                calls += it
+                if (it == 32) candidate else legacy
+            }, { geometryCalls++; ambiguous })
+            assertEquals(expectedMargins, calls)
+            assertSame(if (expectedMargins.last() == 32) candidate else legacy, actual.result)
+            assertEquals(expectedMargins.last(), actual.rightMargin)
+            assertEquals(if (width == 8183) 0 else 1, geometryCalls)
+        }
     }
 
     @Test fun ordinaryFullStopsUseCandidateWithoutAnExtraForward() = runBlocking {

@@ -181,8 +181,8 @@ class Ocr(
         currentCoroutineContext().ensureActive()
         // The rotated vertical strip needs more trailing CTC context: a real seven-kana line
         // lost its final い with 16px despite p>0.999, and retained it with 32px. This adds only
-        // white tensor columns, never source pixels or inferred characters. Horizontal defaults16;
-        // the guarded32 policy is an explicit engine opt-in until native holdout validation.
+        // white tensor columns, never source pixels or inferred characters. Horizontal defaults to
+        // guarded32 after paired native validation; explicit legacy16 remains available for rollback.
         var sourcePixels: IntArray? = null
         fun pixels(): IntArray = sourcePixels ?: IntArray(strip.width * strip.height).also {
             strip.getPixels(it, 0, strip.width, 0, 0, strip.width, strip.height)

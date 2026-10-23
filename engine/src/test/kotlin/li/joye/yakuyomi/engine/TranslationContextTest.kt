@@ -166,7 +166,9 @@ class TranslationContextTest {
     @Test fun pipelineContextUsesTheActualTranslatorRatherThanAnUnrelatedConfig() {
         val actualTranslator = LlmTranslator(apiKey = "synthetic-key", cfg = koreanConfig()).translationContext
         val pipelineConfig = EngineConfig(translator = koreanConfig().copy(toLangName = "Chinese"))
-        val actualOcrPolicy = TranslationContext.forOcrPolicy(pipelineConfig.ocr.ignoreBubble)
+        val actualOcrPolicy = TranslationContext.forOcrPolicy(
+            pipelineConfig.ocr.ignoreBubble, pipelineConfig.ocr.horizontalContextPolicy,
+        )
         val combined = TranslationContext.forPipeline(actualTranslator, actualOcrPolicy, pipelineConfig.translator.filterText)
         assertEquals(TranslationContext.forPipeline(actualTranslator, actualOcrPolicy, null), combined)
         assertNotEquals(
@@ -205,8 +207,9 @@ class TranslationContextTest {
 
     @Test fun freshBalloonOwnershipInvalidatesPreRefinementSavedTargets() {
         val cfg = koreanConfig()
+        val engine = EngineConfig(translator = cfg)
         val translator = TranslationContext.fromTranslator(cfg)
-        val ocr = TranslationContext.forOcrPolicy(0)
+        val ocr = TranslationContext.forOcrPolicy(engine.ocr.ignoreBubble, engine.ocr.horizontalContextPolicy)
         val legacyFields = listOf(
             "pipeline-target-selection-v1", translator.semanticFingerprint, ocr.semanticFingerprint,
             "text-filter-v1", "absent", "",
@@ -219,7 +222,7 @@ class TranslationContextTest {
         }
         val legacy = TranslationContext(digest.digest().joinToString("") { "%02x".format(it) })
         assertNotEquals(legacy, TranslationContext.forPipeline(translator, ocr, null))
-        assertEquals(contextFor(EngineConfig(translator = cfg)), TranslationContext.forPipeline(translator, ocr, null))
+        assertEquals(contextFor(engine), TranslationContext.forPipeline(translator, ocr, null))
     }
 
     @Test fun everyLegacyOcrFingerprintRemainsByteCompatibleWithThePreCandidatePolicy() {
@@ -235,8 +238,11 @@ class TranslationContextTest {
         assertEquals("0c0dd1b20c9f7f22ad13623c31902d7d09192adcc9598a8166e3167a927d9176", vector)
     }
 
-    @Test fun onlyTheOptInContextPolicyChangesTheActualRecognitionContract() {
-        val base = EngineConfig(translator = koreanConfig())
+    @Test fun changingOnlyTheHorizontalContextPolicyChangesTheActualRecognitionContract() {
+        val base = EngineConfig(
+            translator = koreanConfig(),
+            ocr = OcrConfig(horizontalContextPolicy = HorizontalOcrContextPolicy.LEGACY_16),
+        )
         val candidate = base.copy(ocr = base.ocr.copy(horizontalContextPolicy = HorizontalOcrContextPolicy.GUARDED_32))
         assertNotEquals(contextFor(base), contextFor(candidate))
         assertEquals(base.ocr, candidate.ocr.copy(horizontalContextPolicy = HorizontalOcrContextPolicy.LEGACY_16))
@@ -247,6 +253,26 @@ class TranslationContextTest {
         assertNotEquals(
             TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.GUARDED_32),
             TranslationContext.forOcrPolicy(1, HorizontalOcrContextPolicy.GUARDED_32),
+        )
+    }
+
+    @Test fun productionDefaultContextUsesItsActualPolicyWhileTheLegacyHelperStaysCompatible() {
+        val engine = EngineConfig(translator = koreanConfig())
+        assertEquals(HorizontalOcrContextPolicy.GUARDED_32, engine.ocr.horizontalContextPolicy)
+        val actual = TranslationContext.forOcrPolicy(engine.ocr.ignoreBubble, engine.ocr.horizontalContextPolicy)
+        val legacy = TranslationContext.forOcrPolicy(engine.ocr.ignoreBubble)
+        assertEquals(
+            TranslationContext.forOcrPolicy(engine.ocr.ignoreBubble, HorizontalOcrContextPolicy.LEGACY_16),
+            legacy,
+        )
+        assertNotEquals(legacy, actual)
+        assertEquals(
+            TranslationContext.forPipeline(TranslationContext.fromTranslator(engine.translator), actual, null),
+            contextFor(engine),
+        )
+        assertNotEquals(
+            TranslationContext.forPipeline(TranslationContext.fromTranslator(engine.translator), legacy, null),
+            contextFor(engine),
         )
     }
 
