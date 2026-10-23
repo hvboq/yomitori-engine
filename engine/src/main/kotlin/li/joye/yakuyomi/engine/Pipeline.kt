@@ -126,7 +126,12 @@ class Pipeline(
                 val tOcr = System.currentTimeMillis()
                 intentionallyKept += ocr.recognize(page, detection.lines)
                 currentCoroutineContext().ensureActive()
-                regions = Grouping.group(detection.lines)
+                val groupingContext = currentCoroutineContext()
+                regions = refineVerticalBalloonGroups(
+                    Grouping.group(detection.lines), page.width, page.height,
+                    readArgbRow = { x, y, row -> page.getPixels(row, 0, row.size, x, y, row.size, 1) },
+                    checkActive = { groupingContext.ensureActive() },
+                )
                 previousStates = null
                 // Include the initial grouping cost in recognition, as before.
                 initialOcrMs = System.currentTimeMillis() - tOcr

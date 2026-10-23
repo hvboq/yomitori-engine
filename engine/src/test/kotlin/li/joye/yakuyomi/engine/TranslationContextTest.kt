@@ -1,5 +1,7 @@
 package li.joye.yakuyomi.engine
 
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -199,6 +201,25 @@ class TranslationContextTest {
             render = cfg.render.copy(fontSizeMax = 42, fontBorder = false),
         )
         assertEquals(contextFor(cfg), contextFor(changed))
+    }
+
+    @Test fun freshBalloonOwnershipInvalidatesPreRefinementSavedTargets() {
+        val cfg = koreanConfig()
+        val translator = TranslationContext.fromTranslator(cfg)
+        val ocr = TranslationContext.forOcrPolicy(0)
+        val legacyFields = listOf(
+            "pipeline-target-selection-v1", translator.semanticFingerprint, ocr.semanticFingerprint,
+            "text-filter-v1", "absent", "",
+        )
+        val digest = MessageDigest.getInstance("SHA-256")
+        legacyFields.forEach { field ->
+            val bytes = field.toByteArray(Charsets.UTF_8)
+            digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(bytes.size).array())
+            digest.update(bytes)
+        }
+        val legacy = TranslationContext(digest.digest().joinToString("") { "%02x".format(it) })
+        assertNotEquals(legacy, TranslationContext.forPipeline(translator, ocr, null))
+        assertEquals(contextFor(EngineConfig(translator = cfg)), TranslationContext.forPipeline(translator, ocr, null))
     }
 
     private fun contextFor(cfg: EngineConfig): TranslationContext? = TranslationContext.forPipeline(
