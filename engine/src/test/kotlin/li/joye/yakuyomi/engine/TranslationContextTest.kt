@@ -319,9 +319,58 @@ class TranslationContextTest {
         )
     }
 
+    @Test fun uniformCropKeepsAllExistingContextsWhileDiagnosticCropGetsASeparateIdentity() {
+        val diagnosticContexts = mutableListOf<TranslationContext>()
+        for (policy in HorizontalOcrContextPolicy.entries) {
+            for (ignoreBubble in 0..50) {
+                val implicitUniform = TranslationContext.forOcrPolicy(ignoreBubble, policy)
+                val explicitUniform = TranslationContext.forOcrPolicy(
+                    ignoreBubble, policy, HorizontalOcrCropPolicy.UNIFORM,
+                )
+                val diagnostic = TranslationContext.forOcrPolicy(
+                    ignoreBubble, policy, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
+                )
+                assertEquals(implicitUniform, explicitUniform)
+                assertNotEquals(explicitUniform, diagnostic)
+                diagnosticContexts += diagnostic
+            }
+        }
+        assertEquals(153, diagnosticContexts.toSet().size)
+        val guarded32Diagnostic = (0..50).map {
+            TranslationContext.forOcrPolicy(
+                it, HorizontalOcrContextPolicy.GUARDED_32, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
+            ).semanticFingerprint
+        }
+        assertEquals("4440b17da4808aa8ef94ba2a2185779c81fa19f1dc55d8ba7e956cc5c60a6186", guarded32Diagnostic[0])
+        val vector = MessageDigest.getInstance("SHA-256")
+            .digest(guarded32Diagnostic.joinToString("\n").toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        assertEquals("152c2818f90a12d8c78c5a45037c493385ff842acc71b6d53855c365fc818275", vector)
+        for (inactive in listOf(Int.MIN_VALUE, -1, 51, Int.MAX_VALUE)) {
+            assertEquals(
+                guarded32Diagnostic[0],
+                TranslationContext.forOcrPolicy(
+                    inactive, HorizontalOcrContextPolicy.GUARDED_32, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
+                ).semanticFingerprint,
+            )
+        }
+        val baseline = EngineConfig(translator = koreanConfig())
+        val diagnostic = baseline.copy(
+            ocr = baseline.ocr.copy(horizontalCropPolicy = HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC),
+        )
+        assertEquals(HorizontalOcrCropPolicy.UNIFORM, baseline.ocr.horizontalCropPolicy)
+        assertNotEquals(contextFor(baseline), contextFor(diagnostic))
+        assertEquals(
+            baseline,
+            diagnostic.copy(ocr = diagnostic.ocr.copy(horizontalCropPolicy = HorizontalOcrCropPolicy.UNIFORM)),
+        )
+    }
+
     private fun contextFor(cfg: EngineConfig): TranslationContext? = TranslationContext.forPipeline(
         TranslationContext.fromTranslator(cfg.translator),
-        TranslationContext.forOcrPolicy(cfg.ocr.ignoreBubble, cfg.ocr.horizontalContextPolicy),
+        TranslationContext.forOcrPolicy(
+            cfg.ocr.ignoreBubble, cfg.ocr.horizontalContextPolicy, cfg.ocr.horizontalCropPolicy,
+        ),
         cfg.translator.filterText,
     )
 

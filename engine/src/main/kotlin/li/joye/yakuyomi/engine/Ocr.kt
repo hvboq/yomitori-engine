@@ -49,7 +49,7 @@ class Ocr(
 ) : OcrRecognizer {
 
     override val intentionalFilterContext: TranslationContext =
-        TranslationContext.forOcrPolicy(cfg.ignoreBubble, cfg.horizontalContextPolicy)
+        TranslationContext.forOcrPolicy(cfg.ignoreBubble, cfg.horizontalContextPolicy, cfg.horizontalCropPolicy)
 
     /** 實際生效的精度組合："NCNN"（原 param：全 fp16／fp32 依 cfg）或 "NCNN-mixed"（無 adb 時由呼叫端寫進 log 確認）。 */
     val backend: String
@@ -251,9 +251,14 @@ class Ocr(
      */
     private fun expandQuad(pts: List<Pt>, pad: Int, w: Int, h: Int): List<Pt> {
         val rect = Geometry.minAreaRect(pts) ?: return pts
-        return rect.expand(pad.toFloat()).corners().map {
+        val legacy = rect.expand(pad.toFloat()).corners().map {
             Pt(it.x.coerceIn(0f, (w - 1).toFloat()), it.y.coerceIn(0f, (h - 1).toFloat()))
         }
+        if (cfg.horizontalCropPolicy == HorizontalOcrCropPolicy.UNIFORM) return legacy
+        // Explicit X4/Y2 diagnostics may change only configured4/attempt4 horizontal source crops.
+        return selectHorizontalOcrCropQuad(
+            pts, legacy, cfg.stripPad, pad, w, h, cfg.horizontalCropPolicy, ::sortPnts,
+        )
     }
 
     /** 對齊 generic.py:sort_pnts —— 回傳排序後 4 點與是否直書。 */

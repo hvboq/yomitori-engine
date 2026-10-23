@@ -23,21 +23,27 @@ data class TranslationContext(val semanticFingerprint: String) {
         )
 
         /**
-         * Ordinary recovery/precision tuning preserves targets; the horizontal selection policy differs.
-         * The one-argument helper retains its legacy contract. Actual OCR passes its explicit policy.
+         * Ordinary recovery/precision tuning preserves targets; explicit horizontal policies differ.
+         * Existing helpers retain their uniform-crop contract. Actual OCR passes both explicit policies.
          */
         fun forOcrPolicy(
             ignoreBubble: Int,
             horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.LEGACY_16,
+            horizontalCropPolicy: HorizontalOcrCropPolicy = HorizontalOcrCropPolicy.UNIFORM,
         ): TranslationContext {
             val fields = listOf("ocr-intentional-filter-v1", ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0")
+            val contextFields = when (horizontalContextPolicy) {
+                HorizontalOcrContextPolicy.LEGACY_16 -> fields
+                HorizontalOcrContextPolicy.GUARDED_32 ->
+                    fields + "horizontal-white-context32-stemmed-ring-fallback16-v1"
+                HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC ->
+                    fields + "horizontal-white-context48-stemmed-ring-fallback16-diagnostic-v1"
+            }
             return fingerprint(
-                when (horizontalContextPolicy) {
-                    HorizontalOcrContextPolicy.LEGACY_16 -> fields
-                    HorizontalOcrContextPolicy.GUARDED_32 ->
-                        fields + "horizontal-white-context32-stemmed-ring-fallback16-v1"
-                    HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC ->
-                        fields + "horizontal-white-context48-stemmed-ring-fallback16-diagnostic-v1"
+                when (horizontalCropPolicy) {
+                    HorizontalOcrCropPolicy.UNIFORM -> contextFields
+                    HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC ->
+                        contextFields + "horizontal-crop-config4-attempt4-x4-y2-diagnostic-v1"
                 },
             )
         }

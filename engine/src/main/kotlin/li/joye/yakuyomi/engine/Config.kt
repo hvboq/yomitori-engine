@@ -29,6 +29,14 @@ enum class HorizontalOcrContextPolicy {
     GUARDED_48_DIAGNOSTIC,
 }
 
+/** Source-crop geometry; the nondefault policy is reserved for fixed paired diagnostics. */
+enum class HorizontalOcrCropPolicy {
+    UNIFORM,
+
+    /** Only configured pad4's first horizontal crop uses local reading-axis4/orthogonal2 margins. */
+    X4_Y2_DIAGNOSTIC,
+}
+
 data class OcrConfig(
     val textHeight: Int = 48,         // 48px CTC
     val minTextLength: Int = 0,       // config.ocr.min_text_length
@@ -70,6 +78,7 @@ data class OcrConfig(
     // Guarded32 is the default after paired native public-path validation. It changes only white
     // tensor context, with bounded16 fallback for capacity or an independently verified stemmed ring.
     val horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.GUARDED_32,
+    val horizontalCropPolicy: HorizontalOcrCropPolicy = HorizontalOcrCropPolicy.UNIFORM,
 )
 
 // 預設 few-shot（日→繁中）：示範 <|i|> 逐行格式。改語言對時連同 toLangName/fromLangName 一起換成對應譯文。
