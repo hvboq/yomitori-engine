@@ -44,10 +44,11 @@ So every native entry point stays in this module, even the ones only one side us
 | `detectDbnetNative` | `detectDbnet` | `Detector` (translation and night reading) |
 | `cpuSupportsFp16Native` | `cpuSupportsFp16` | OCR param choice (`:engine`) |
 | `ocrCtcNative` | `ocrCtc` | `Ocr` (`:engine`) |
+| `ocrCtcTopKDiagnosticNative` | `ocrCtcTopKDiagnostic` | explicitly selected diagnostic fixtures only |
 | `inpaintAotNative` | `inpaintAot` | `Inpainter` (`:engine`) |
 | `extractNative` | `extract` | character segmentation (`:nightread-android`) |
 
-Night reading on its own therefore carries the two small OCR and inpaint functions it never calls. NCNN's layer code is linked in full either way.
+Night reading on its own therefore carries the small OCR and inpaint functions it never calls. NCNN's layer code is linked in full either way.
 
 `consumer-rules.pro` keeps the native method names through R8; it travels with this module to every app that uses it.
 
@@ -61,6 +62,14 @@ Night reading on its own therefore carries the two small OCR and inpaint functio
 ## `@InternalEngineApi`
 
 `NcnnBackend` and `Geometry` were `internal` before the split. Kotlin's `internal` does not cross Gradle modules, and `:engine` and `:nightread-android` both need them, so they are now public but marked `@InternalEngineApi`, an opt-in annotation at error level. The three engine modules opt in for the whole module. Outside code should not opt in: these are not a public API and can change at any time. `ImageOps` is still `internal`.
+
+## Raw OCR diagnostics
+
+`ocrCtcTopKDiagnostic` also requires `@OcrCtcDiagnosticApi`. It returns all CTC time steps with fixed K=8, full-vocabulary log probabilities, and a separate blank (ID 0) log probability even when blank is outside the top eight. IDs are ordered by raw logit descending, then ID ascending for exact ties. Returned arrays belong to the caller. This is an observation API, not the production decoder or a candidate-selection policy.
+
+Rank zero is checked against an independent legacy greedy reduction of the same forward output, including each ID and float's raw bits. Preserve signed zero and raw float bits when exporting scores. A separate call to the old `ocrCtc` entry tests cross-forward parity; neither comparison substitutes for checking public `Ocr.recognize`, which can apply context fallback, correction and recovery.
+
+The diagnostic accepts height 48, width 8..8199, T=`width/4-1` in 1..2048, vocabulary size 8..65536, exact CHW length `3*width*height`, and positional encoding of at least `320*T` values. Shape, overflow, finite-score and allocation failures propagate. Pass the owning OCR net's actual thread count: native code verifies it, and the wrapper uses the existing forward gate and multi-thread inference lock. Keep the owner alive, use its single executor, and finish every synchronous call before close/release; the forward lock does not protect handle lifetime. Diagnostic staging uses bounded nothrow allocations without changing the existing `-fno-exceptions` build option or the single-library layout.
 
 ## Downloading models
 

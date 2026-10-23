@@ -315,3 +315,170 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcNative(
     env->ReleaseFloatArrayElements(logpOut, ol, 0);
     return t;
 }
+
+// Diagnostic addition only: existing ocrCtcNative and every production forward stay byte-identical.
+// Additional headers required by this independent diagnostic entry:
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <new>
+
+static jint ocrTopKDiagnosticException(JNIEnv* env, const char* className, const char* message) {
+    if (!env->ExceptionCheck()) {
+        jclass klass = env->FindClass(className);
+        if (klass != nullptr) {
+            env->ThrowNew(klass, message);
+            env->DeleteLocalRef(klass);
+        }
+    }
+    return -100;
+}
+
+// K=8, T<=2048, D<=65536. Output metadata is [T,D,K]. No T*D buffer crosses JNI.
+// -1 invalid handle; -2 bad input/output lengths/capacity; -3 forward/input failed;
+// -4 unsupported output shape/vocabulary; -5 non-finite/invalid CTC numerics;
+// -6 actual net thread-count mismatch; -100 pending Java exception (including allocation).
+extern "C" JNIEXPORT jint JNICALL
+Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcTopKDiagnosticNative(
+        JNIEnv* env, jobject, jlong handle,
+        jfloatArray chw, jint w, jint h, jfloatArray pe, jint t, jint numThreads,
+        jintArray idsOut, jfloatArray logpOut, jfloatArray blankLogpOut,
+        jintArray greedyIdsOut, jfloatArray greedyLogpOut, jintArray shapeOut) {
+    constexpr int K = 8;
+    constexpr int PE_WIDTH = 320;
+    constexpr int MAX_T = 2048;
+    constexpr int MAX_W = 8199;
+    constexpr int MAX_D = 65536;
+    if (env->ExceptionCheck()) return -100;
+    if (!handle) return -1;
+    if (!chw || !pe || !idsOut || !logpOut || !blankLogpOut ||
+        !greedyIdsOut || !greedyLogpOut || !shapeOut) return -2;
+    if (h != 48 || w < 8 || w > MAX_W || t < 1 || t > MAX_T || w / 4 - 1 != t || numThreads < 1) return -2;
+    const uint64_t area64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    const uint64_t chw64 = area64 * 3;
+    const uint64_t pe64 = static_cast<uint64_t>(t) * PE_WIDTH;
+    const uint64_t ranked64 = static_cast<uint64_t>(t) * K;
+    const uint64_t maxJsize = static_cast<uint64_t>(std::numeric_limits<jsize>::max());
+    const uint64_t maxFloats = static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(float));
+    if (chw64 > maxJsize || pe64 > maxJsize || ranked64 > maxJsize ||
+        chw64 > maxFloats || pe64 > maxFloats || ranked64 > maxFloats) return -2;
+    if (static_cast<uint64_t>(env->GetArrayLength(chw)) != chw64 ||
+        static_cast<uint64_t>(env->GetArrayLength(pe)) < pe64 ||
+        static_cast<uint64_t>(env->GetArrayLength(idsOut)) != ranked64 ||
+        static_cast<uint64_t>(env->GetArrayLength(logpOut)) != ranked64 ||
+        env->GetArrayLength(blankLogpOut) != t || env->GetArrayLength(greedyIdsOut) != t ||
+        env->GetArrayLength(greedyLogpOut) != t || env->GetArrayLength(shapeOut) != 3) return -2;
+    if (env->ExceptionCheck()) return -100;
+    ncnn::Net* net = reinterpret_cast<ncnn::Net*>(handle);
+    if (net->opt.num_threads != numThreads) return -6;
+
+    // This target inherits -fno-exceptions from NCNN. New allocations use nothrow;
+    // do not add try/catch or change the shared production target's compiler flags.
+    {
+        // Allocators precede ALL Mats/Extractor, so they are destroyed after every reference.
+        ForwardPools pools;
+        ncnn::Mat inMat(w, h, 3);
+        ncnn::Mat peMat(PE_WIDTH, t);
+        if (inMat.empty() || peMat.empty()) {
+            return ocrTopKDiagnosticException(env, "java/lang/OutOfMemoryError", "OCR diagnostic tensor allocation failed");
+        }
+        const size_t area = static_cast<size_t>(area64);
+        for (int channel = 0; channel < 3; channel++) {
+            env->GetFloatArrayRegion(
+                    chw, static_cast<jsize>(channel * area), static_cast<jsize>(area), inMat.channel(channel));
+            if (env->ExceptionCheck()) return -100;
+        }
+        env->GetFloatArrayRegion(pe, 0, static_cast<jsize>(pe64), reinterpret_cast<float*>(peMat.data));
+        if (env->ExceptionCheck()) return -100;
+        ncnn::Mat out;
+        ncnn::Extractor ex = net->create_extractor();
+        pools.configure(ex);
+        if (ex.input("in0", inMat) != 0 || ex.input("in1", peMat) != 0 || ex.extract("out0", out) != 0) return -3;
+        if (out.empty() || !((out.dims == 2) || (out.dims == 3 && out.c == 1)) ||
+            out.h != t || out.w < K || out.w > MAX_D || out.elemsize != 4 || out.elempack != 1) return -4;
+        const int D = out.w;
+        const uint64_t logits64 = static_cast<uint64_t>(t) * static_cast<uint64_t>(D);
+        if (logits64 > maxFloats || out.total() < logits64) return -4;
+        const float* base = reinterpret_cast<const float*>(out.data);
+
+        // Stage only bounded T*K and T values. Java output arrays are not published until all
+        // rows have passed validation; JNI copy exceptions propagate and no result is returned.
+        const size_t count = static_cast<size_t>(ranked64);
+        std::unique_ptr<jint[]> ids(new (std::nothrow) jint[count]);
+        std::unique_ptr<jfloat[]> logp(new (std::nothrow) jfloat[count]);
+        std::unique_ptr<jfloat[]> blankLogp(new (std::nothrow) jfloat[static_cast<size_t>(t)]);
+        std::unique_ptr<jint[]> greedyIds(new (std::nothrow) jint[static_cast<size_t>(t)]);
+        std::unique_ptr<jfloat[]> greedyLogp(new (std::nothrow) jfloat[static_cast<size_t>(t)]);
+        if (!ids || !logp || !blankLogp || !greedyIds || !greedyLogp) {
+            return ocrTopKDiagnosticException(env, "java/lang/OutOfMemoryError", "OCR diagnostic allocation failed");
+        }
+        for (int step = 0; step < t; step++) {
+            const float* row = base + static_cast<size_t>(step) * static_cast<size_t>(D);
+            std::array<int, K> topIds{};
+            std::array<float, K> topValues{};
+            int filled = 0;
+            int best = 0;
+            float bestV = row[0];
+            for (int c = 0; c < D; c++) {
+                const float value = row[c];
+                if (!std::isfinite(value)) return -5;
+                // Identical ascending-ID/strict-'>' legacy argmax; stable insertion below is
+                // independent and preserves ID ascending for exactly equal raw float logits.
+                if (c > 0 && row[c] > bestV) { bestV = row[c]; best = c; }
+                int position = 0;
+                while (position < filled && !(value > topValues[position])) position++;
+                if (position < K) {
+                    const int last = filled < K ? filled : K - 1;
+                    for (int rank = last; rank > position; rank--) {
+                        topIds[rank] = topIds[rank - 1];
+                        topValues[rank] = topValues[rank - 1];
+                    }
+                    topIds[position] = c;
+                    topValues[position] = value;
+                    if (filled < K) filled++;
+                }
+            }
+            if (filled != K || topIds[0] != best) return -5;
+            double sum = 0.0;
+            // Preserve BOTH the D iteration order and float subtraction BEFORE double cast.
+            for (int c = 0; c < D; c++) {
+                const float shifted = row[c] - bestV;
+                if (!std::isfinite(shifted)) return -5;
+                sum += exp(static_cast<double>(shifted));
+            }
+            if (!std::isfinite(sum) || sum < 1.0) return -5;
+            const double logSum = log(sum);
+            // Keep the legacy expression verbatim: -log(1) is -0.0, while 0-log(1)
+            // would be +0.0 and fail the required Float.toRawBits greedy parity.
+            const jfloat legacy = static_cast<jfloat>(-log(sum));
+            if (!std::isfinite(legacy)) return -5;
+            greedyIds[step] = best;
+            greedyLogp[step] = legacy;
+            const size_t offset = static_cast<size_t>(step) * K;
+            for (int rank = 0; rank < K; rank++) {
+                ids[offset + rank] = topIds[rank];
+                const jfloat score = rank == 0 ? legacy : static_cast<jfloat>(
+                        static_cast<double>(row[topIds[rank]] - bestV) - logSum);
+                if (!std::isfinite(score)) return -5;
+                logp[offset + rank] = score;
+            }
+            blankLogp[step] = best == 0 ? legacy : static_cast<jfloat>(
+                    static_cast<double>(row[0] - bestV) - logSum);
+            if (!std::isfinite(blankLogp[step])) return -5;
+        }
+        env->SetIntArrayRegion(idsOut, 0, static_cast<jsize>(ranked64), ids.get());
+        if (env->ExceptionCheck()) return -100;
+        env->SetFloatArrayRegion(logpOut, 0, static_cast<jsize>(ranked64), logp.get());
+        if (env->ExceptionCheck()) return -100;
+        env->SetFloatArrayRegion(blankLogpOut, 0, t, blankLogp.get());
+        if (env->ExceptionCheck()) return -100;
+        env->SetIntArrayRegion(greedyIdsOut, 0, t, greedyIds.get());
+        if (env->ExceptionCheck()) return -100;
+        env->SetFloatArrayRegion(greedyLogpOut, 0, t, greedyLogp.get());
+        if (env->ExceptionCheck()) return -100;
+        const jint shape[3] = {t, D, K};
+        env->SetIntArrayRegion(shapeOut, 0, 3, shape);
+        if (env->ExceptionCheck()) return -100;
+        return t;
+    }
+}

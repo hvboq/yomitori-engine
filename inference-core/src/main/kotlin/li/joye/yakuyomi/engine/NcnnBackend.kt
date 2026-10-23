@@ -367,4 +367,125 @@ object NcnnBackend {
      */
     fun ocrCtc(handle: Long, chw: FloatArray, w: Int, h: Int, pe: FloatArray, t: Int, idx: IntArray, logp: FloatArray, serialize: Boolean): Int =
         forward(serialize, lowPriority = false, hook = null) { ocrCtcNative(handle, chw, w, h, pe, t, idx, logp) }
+    /** Diagnostic-only JNI; production ocrCtcNative remains unchanged. */
+    private external fun ocrCtcTopKDiagnosticNative(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        pe: FloatArray,
+        t: Int,
+        numThreads: Int,
+        ids: IntArray,
+        logp: FloatArray,
+        blankLogp: FloatArray,
+        greedyIds: IntArray,
+        greedyLogp: FloatArray,
+        shape: IntArray,
+    ): Int
+
+    /**
+     * Observe all T primary CTC rows, with fixed K=8 and full-vocabulary normalization.
+     * This does not apply Ocr's context fallback, circle correction, filtering or recovery.
+     *
+     * [numThreads] must be the owning Ocr's actual private threads value. Native verifies it
+     * against Net.opt; only a one-thread net may bypass the existing global forward lock.
+     * The caller must retain that Ocr, make synchronous calls on its single executor, and wait
+     * for every call before close/releaseNet. The forward lock is not a handle-lifetime lease.
+     * No second net, second .so, alternate PE, or generic in0-only extractor is used.
+     *
+     * Rank zero is compared per T (ID and Float raw bits) to an independent legacy greedy loop
+     * over the same out0. A separate old ocrCtc call is a different-forward parity observation.
+     * Invalid shape/numerics/allocation propagates as a failure, never an empty OCR or a skip.
+     */
+    @OcrCtcDiagnosticApi
+    fun ocrCtcTopKDiagnostic(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        pe: FloatArray,
+        t: Int,
+        numThreads: Int,
+    ): OcrCtcTopKDiagnosticResult {
+        require(handle != 0L) { "A live caller-owned OCR handle is required" }
+        require(h == 48 && w in 8..8199 && t in 1..2048 && w.toLong() / 4 - 1 == t.toLong()) {
+            "Invalid diagnostic OCR dimensions or time-step capacity"
+        }
+        require(numThreads > 0) { "The actual OCR thread count is required" }
+        val area = w.toLong() * h
+        val peValues = t.toLong() * 320
+        val rankedValues = t.toLong() * 8
+        require(area <= Int.MAX_VALUE / 3L && chw.size.toLong() == area * 3) {
+            "Diagnostic OCR CHW dimensions disagree"
+        }
+        require(peValues <= Int.MAX_VALUE && pe.size.toLong() >= peValues) {
+            "Diagnostic OCR PE is shorter than T*320"
+        }
+        require(rankedValues <= Int.MAX_VALUE) { "Diagnostic OCR top-K output is too large" }
+        val ids = IntArray(rankedValues.toInt())
+        val logp = FloatArray(rankedValues.toInt())
+        val blankLogp = FloatArray(t)
+        val greedyIds = IntArray(t)
+        val greedyLogp = FloatArray(t)
+        val shape = IntArray(3)
+        val rc = forward(numThreads > 1, lowPriority = false, hook = null) {
+            ocrCtcTopKDiagnosticNative(
+                handle, chw, w, h, pe, t, numThreads, ids, logp, blankLogp, greedyIds, greedyLogp, shape,
+            )
+        }
+        check(rc == t && shape[0] == t && shape[1] in 8..65536 && shape[2] == 8) {
+            "NCNN OCR top-K diagnostic failed: rc=$rc"
+        }
+        check(logp.all { it.isFinite() } && blankLogp.all { it.isFinite() } && greedyLogp.all { it.isFinite() }) {
+            "Non-finite OCR top-K diagnostic score"
+        }
+        for (step in 0 until t) {
+            val offset = step * 8
+            check(ids[offset] == greedyIds[step] && logp[offset].toRawBits() == greedyLogp[step].toRawBits()) {
+                "Same-forward OCR top-K and legacy greedy disagree"
+            }
+            check(greedyIds[step] in 0 until shape[1])
+            for (rank in 0 until 8) {
+                check(ids[offset + rank] in 0 until shape[1])
+            }
+            if (greedyIds[step] == 0) {
+                check(blankLogp[step].toRawBits() == greedyLogp[step].toRawBits()) {
+                    "Blank/rank-zero OCR score bits disagree"
+                }
+            }
+        }
+        return OcrCtcTopKDiagnosticResult(t, shape[1], 8, ids, logp, blankLogp, greedyIds, greedyLogp)
+    }
+
 }
+
+/** Explicit opt-in for bounded observations; never a production decoding/selection policy. */
+@RequiresOptIn(
+    message = "Raw CTC diagnostic API; opt in only in an explicitly selected diagnostic fixture",
+    level = RequiresOptIn.Level.ERROR,
+)
+@Retention(AnnotationRetention.BINARY)
+@Target(AnnotationTarget.CLASS, AnnotationTarget.FUNCTION)
+annotation class OcrCtcDiagnosticApi
+
+/**
+ * Fresh caller-owned arrays; no native pointers/references survive this synchronous call.
+ * [ids]/[logp] use offset step*k+rank, all steps retained, raw-logit descending then ID ascending.
+ * Scores use every one of [vocabularySize] logits, never renormalization over the top eight.
+ * [blankLogp] always contains class ID 0 even when blank is outside those eight alternatives.
+ * [greedyIds]/[greedyLogp] are the unchanged legacy arithmetic over the SAME out0, not another
+ * invocation of the old JNI entry and not Ocr.recognize's final guarded/corrected output.
+ */
+@InternalEngineApi
+@OcrCtcDiagnosticApi
+class OcrCtcTopKDiagnosticResult internal constructor(
+    val steps: Int,
+    val vocabularySize: Int,
+    val k: Int,
+    val ids: IntArray,
+    val logp: FloatArray,
+    val blankLogp: FloatArray,
+    val greedyIds: IntArray,
+    val greedyLogp: FloatArray,
+)
