@@ -21,7 +21,13 @@ data class EngineConfig(
 )
 
 /** Horizontal tensor context; LEGACY_16 remains available for rollback and fixed comparisons. */
-enum class HorizontalOcrContextPolicy { LEGACY_16, GUARDED_32 }
+enum class HorizontalOcrContextPolicy {
+    LEGACY_16,
+    GUARDED_32,
+
+    /** Explicit diagnostic only; no quality improvement or production promotion is implied. */
+    GUARDED_48_DIAGNOSTIC,
+}
 
 data class OcrConfig(
     val textHeight: Int = 48,         // 48px CTC

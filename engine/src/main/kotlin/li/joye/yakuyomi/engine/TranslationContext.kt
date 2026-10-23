@@ -32,8 +32,13 @@ data class TranslationContext(val semanticFingerprint: String) {
         ): TranslationContext {
             val fields = listOf("ocr-intentional-filter-v1", ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0")
             return fingerprint(
-                if (horizontalContextPolicy == HorizontalOcrContextPolicy.LEGACY_16) fields else
-                    fields + "horizontal-white-context32-stemmed-ring-fallback16-v1",
+                when (horizontalContextPolicy) {
+                    HorizontalOcrContextPolicy.LEGACY_16 -> fields
+                    HorizontalOcrContextPolicy.GUARDED_32 ->
+                        fields + "horizontal-white-context32-stemmed-ring-fallback16-v1"
+                    HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC ->
+                        fields + "horizontal-white-context48-stemmed-ring-fallback16-diagnostic-v1"
+                },
             )
         }
 

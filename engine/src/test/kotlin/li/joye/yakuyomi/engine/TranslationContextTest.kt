@@ -238,6 +238,49 @@ class TranslationContextTest {
         assertEquals("0c0dd1b20c9f7f22ad13623c31902d7d09192adcc9598a8166e3167a927d9176", vector)
     }
 
+    @Test fun everyGuarded32OcrFingerprintRemainsByteCompatibleWithTheProductionPolicy() {
+        val contexts = (0..50).map { value ->
+            TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.GUARDED_32).semanticFingerprint
+        }
+        assertEquals("db1c82f4adad3c48d2755998063c4c7ffc4db906dc1887aa694e40bfa2d0f437", contexts[0])
+        val vector = MessageDigest.getInstance("SHA-256").digest(contexts.joinToString("\n").toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        assertEquals("98d19b1d05ffaf7fff5a8d9e3c261bcc21ace972b40147f89eb3739616da3f83", vector)
+    }
+
+    @Test fun diagnostic48HasASeparateFixedContractWithoutChangingTheProductionDefault() {
+        val policy = HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC
+        val contexts = (0..50).map { value -> TranslationContext.forOcrPolicy(value, policy) }
+        assertEquals(51, contexts.toSet().size)
+        assertEquals(
+            "fd445a26505d054ae4d20fd22b6346823bfac8ff2f89ea61c92ccbe61313c49c",
+            contexts[0].semanticFingerprint,
+        )
+        val vector = MessageDigest.getInstance("SHA-256")
+            .digest(contexts.joinToString("\n") { it.semanticFingerprint }.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        assertEquals("f485253b52795332281512d7065b2b5f21f7f60783b0c534855499a2f6099d60", vector)
+        for (value in 0..50) {
+            assertNotEquals(
+                TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.LEGACY_16), contexts[value],
+            )
+            assertNotEquals(
+                TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.GUARDED_32), contexts[value],
+            )
+        }
+        for (value in listOf(Int.MIN_VALUE, -1, 51, Int.MAX_VALUE)) {
+            assertEquals(contexts[0], TranslationContext.forOcrPolicy(value, policy))
+        }
+        val base = EngineConfig(translator = koreanConfig())
+        assertEquals(HorizontalOcrContextPolicy.GUARDED_32, base.ocr.horizontalContextPolicy)
+        val diagnostic = base.copy(ocr = base.ocr.copy(horizontalContextPolicy = policy))
+        assertEquals(
+            base,
+            diagnostic.copy(ocr = diagnostic.ocr.copy(horizontalContextPolicy = base.ocr.horizontalContextPolicy)),
+        )
+        assertNotEquals(contextFor(base), contextFor(diagnostic))
+    }
+
     @Test fun changingOnlyTheHorizontalContextPolicyChangesTheActualRecognitionContract() {
         val base = EngineConfig(
             translator = koreanConfig(),

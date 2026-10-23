@@ -121,6 +121,75 @@ class OcrHorizontalContextPolicyTest {
         assertEquals(listOf(16), calls)
     }
 
+    @Test fun diagnostic48CapacityFallbackPreservesEveryLegacyValidWidthWithoutInspectingGeometry() = runBlocking {
+        val policy = HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC
+        assertEquals(48, horizontalOcrRightMargin(1, policy))
+        assertEquals(48, horizontalOcrRightMargin(8151, policy))
+        val candidateCalls = mutableListOf<Int>()
+        val candidate = inferHorizontalOcrContext(policy, 8151, {
+            candidateCalls += it
+            "境界" to 0.9f
+        }, { fail("A non-full-stop result must not inspect geometry"); false })
+        assertEquals(48, candidate.rightMargin)
+        assertEquals(listOf(48), candidateCalls)
+        for (width in 8152..8183) {
+            assertEquals(16, horizontalOcrRightMargin(width, policy))
+            val calls = mutableListOf<Int>()
+            val legacy = "幅境界。" to 0.9f
+            val actual = inferHorizontalOcrContext(policy, width, {
+                calls += it
+                legacy
+            }, { fail("Capacity fallback must not inspect geometry or start another forward"); false })
+            assertSame(legacy, actual.result)
+            assertEquals(16, actual.rightMargin)
+            assertEquals(listOf(16), calls)
+        }
+    }
+
+    @Test fun diagnostic48OrdinaryFullStopUsesOneCandidateForward() = runBlocking {
+        val candidate = "本文。" to 0.81f
+        val calls = mutableListOf<Int>()
+        var geometryCalls = 0
+        val actual = inferHorizontalOcrContext(HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC, 150, {
+            calls += it
+            candidate
+        }, { geometryCalls++; false })
+        assertSame(candidate, actual.result)
+        assertEquals(48, actual.rightMargin)
+        assertEquals(listOf(48), calls)
+        assertEquals(1, geometryCalls)
+    }
+
+    @Test fun diagnostic48StemGuardSelectsExactlyOneWholeLegacyResultIncludingBlankOrFullStop() = runBlocking {
+        for (legacy in listOf("別の本文♪" to 0.51f, "" to 0f, "別の本文。" to 0.6f)) {
+            val candidate = "候補の本文。" to 0.99999f
+            val calls = mutableListOf<Int>()
+            var geometryCalls = 0
+            val actual = inferHorizontalOcrContext(HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC, 150, {
+                calls += it
+                if (it == 48) candidate else legacy
+            }, { geometryCalls++; true })
+            assertSame(legacy, actual.result)
+            assertEquals(16, actual.rightMargin)
+            assertEquals(listOf(48, 16), calls)
+            assertEquals(1, geometryCalls)
+        }
+    }
+
+    @Test fun diagnostic48PreservesNonTerminalModelTextWithoutInspectingGeometry() = runBlocking {
+        for (text in listOf("", "これは", "ことば", "らっぱ", "末尾、", "歌♪", "音楽♫", "「本文。」")) {
+            val prediction = text to 0.7f
+            val calls = mutableListOf<Int>()
+            val actual = inferHorizontalOcrContext(HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC, 150, {
+                calls += it
+                prediction
+            }, { fail("Only a terminal full stop may inspect the unchanged stem guard"); false })
+            assertSame(prediction, actual.result)
+            assertEquals(48, actual.rightMargin)
+            assertEquals(listOf(48), calls)
+        }
+    }
+
     @Test fun widthsTooLargeForLegacyAndInvalidWidthsStillFailBeforeCallingNative() = runBlocking {
         for (policy in HorizontalOcrContextPolicy.entries) {
             for (width in listOf(8184, Int.MAX_VALUE, 0, -1)) {
@@ -138,45 +207,62 @@ class OcrHorizontalContextPolicyTest {
     }
 
     @Test fun nativeCapacityAndCancellationFailuresPropagateFromEitherForward() = runBlocking {
-        for (failure in listOf(IllegalStateException("native"), OcrInputTooLong(9999), CancellationException("stop"))) {
-            for (failingMargin in listOf(32, 16)) {
-                val actual = runCatching {
-                    inferHorizontalOcrContext(HorizontalOcrContextPolicy.GUARDED_32, 150, {
-                        if (it == failingMargin) throw failure
-                        "本文。" to 0.9f
-                    }, { true })
-                }.exceptionOrNull()
-                assertSame(failure, actual)
+        for (policy in guardedPolicies) {
+            val primaryMargin = horizontalOcrRightMargin(150, policy)
+            val failures = listOf(IllegalStateException("native"), OcrInputTooLong(9999), CancellationException("stop"))
+            for (failure in failures) {
+                for (failingMargin in listOf(primaryMargin, 16)) {
+                    val calls = mutableListOf<Int>()
+                    val actual = runCatching {
+                        inferHorizontalOcrContext(policy, 150, {
+                            calls += it
+                            if (it == failingMargin) throw failure
+                            "本文。" to 0.9f
+                        }, { true })
+                    }.exceptionOrNull()
+                    assertSame(failure, actual)
+                    assertEquals(if (failingMargin == 16) listOf(primaryMargin, 16) else listOf(primaryMargin), calls)
+                }
             }
         }
     }
 
     @Test fun cancellationDuringGeometryPreventsTheLegacyForward() {
-        val calls = mutableListOf<Int>()
-        val cancellation = CancellationException("cancel geometry")
-        val error = runCatching {
-            runBlocking {
-                val job = currentCoroutineContext()[Job]!!
-                inferHorizontalOcrContext(HorizontalOcrContextPolicy.GUARDED_32, 150, {
-                    calls += it
-                    "本文。" to 0.9f
-                }, { job.cancel(cancellation); true })
-            }
-        }.exceptionOrNull()
-        assertSame(cancellation, error)
-        assertEquals(listOf(32), calls)
+        for (policy in guardedPolicies) {
+            val calls = mutableListOf<Int>()
+            val cancellation = CancellationException("cancel geometry")
+            val error = runCatching {
+                runBlocking {
+                    val job = currentCoroutineContext()[Job]!!
+                    inferHorizontalOcrContext(policy, 150, {
+                        calls += it
+                        "本文。" to 0.9f
+                    }, { job.cancel(cancellation); true })
+                }
+            }.exceptionOrNull()
+            assertSame(cancellation, error)
+            assertEquals(listOf(horizontalOcrRightMargin(150, policy)), calls)
+        }
     }
 
     @Test fun aGeometryFailurePropagatesInsteadOfSelectingAnUnverifiedPrediction() = runBlocking {
-        val failure = IllegalStateException("pixel reader")
-        val calls = mutableListOf<Int>()
-        val error = runCatching {
-            inferHorizontalOcrContext(HorizontalOcrContextPolicy.GUARDED_32, 150, {
-                calls += it
-                "本文。" to 0.9f
-            }, { throw failure })
-        }.exceptionOrNull()
-        assertSame(failure, error)
-        assertEquals(listOf(32), calls)
+        for (policy in guardedPolicies) {
+            for (failure in listOf(IllegalStateException("pixel reader"), CancellationException("cancel geometry"))) {
+                val calls = mutableListOf<Int>()
+                val error = runCatching {
+                    inferHorizontalOcrContext(policy, 150, {
+                        calls += it
+                        "本文。" to 0.9f
+                    }, { throw failure })
+                }.exceptionOrNull()
+                assertSame(failure, error)
+                assertEquals(listOf(horizontalOcrRightMargin(150, policy)), calls)
+            }
+        }
     }
+
+    private val guardedPolicies = listOf(
+        HorizontalOcrContextPolicy.GUARDED_32,
+        HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC,
+    )
 }

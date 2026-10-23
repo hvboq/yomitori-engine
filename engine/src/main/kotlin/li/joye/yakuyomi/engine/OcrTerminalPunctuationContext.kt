@@ -8,16 +8,20 @@ import kotlin.math.max
 /** Preserve every legacy-valid width. A candidate-only capacity boundary selects16 before allocation. */
 internal fun horizontalOcrRightMargin(stripWidth: Int, policy: HorizontalOcrContextPolicy): Int {
     checkedOcrInputWidth(stripWidth, 16)
-    return if (policy == HorizontalOcrContextPolicy.GUARDED_32 &&
-        (stripWidth.toLong() + 32) / 4 - 1 <= OCR_MAX_TIME_STEPS
-    ) 32 else 16
+    val requestedMargin = when (policy) {
+        HorizontalOcrContextPolicy.LEGACY_16 -> 16
+        HorizontalOcrContextPolicy.GUARDED_32 -> 32
+        HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC -> 48
+    }
+    return if ((stripWidth.toLong() + requestedMargin) / 4 - 1 <= OCR_MAX_TIME_STEPS) requestedMargin else 16
 }
 
 internal data class OcrContextPrediction(val result: Pair<String, Float>, val rightMargin: Int)
 
 /**
- * At most two raw forwards per crop: candidate32 and one complete legacy16 fallback. The fallback
- * selects a model result; it never removes a predicted character or chooses by average confidence.
+ * At most two context-selection forwards per crop: guarded32 or diagnostic48, then at most one
+ * complete legacy16 fallback. This is not a bound on callers' body verification or crop recovery.
+ * The fallback selects a model result; it never removes a character or chooses by confidence.
  * Callers perform their existing full-stop/body verification against the selected margin.
  */
 internal suspend fun inferHorizontalOcrContext(
@@ -30,7 +34,7 @@ internal suspend fun inferHorizontalOcrContext(
     val margin = horizontalOcrRightMargin(stripWidth, policy)
     val first = infer(margin)
     currentCoroutineContext().ensureActive()
-    if (margin == 32 && first.first.endsWith("。") && hasStemmedRing()) {
+    if (margin != 16 && first.first.endsWith("。") && hasStemmedRing()) {
         currentCoroutineContext().ensureActive()
         val legacy = infer(16)
         currentCoroutineContext().ensureActive()
