@@ -1,6 +1,6 @@
 package li.joye.yakuyomi.engine
 
-/** A response is usable only if every requested ID occurs exactly once with nonempty text. */
+/** A response is usable only if every requested ID occurs exactly once with usable target text. */
 internal object TranslationResponseParser {
     private val marker = Regex("""<\|(\d+)\|>""")
     private val fenced = Regex("""```(?:text|plaintext)?[\t ]*\r?\n([\s\S]*?)\r?\n```""")
@@ -33,7 +33,7 @@ internal object TranslationResponseParser {
             }
             val end = matches.getOrNull(index + 1)?.range?.first ?: text.length
             val value = text.substring(match.range.last + 1, end).trim()
-            require(value.isNotBlank() && "<|" !in value) { "Empty translation or malformed ID" }
+            require(value.hasTranslationContent() && "<|" !in value) { "Empty translation or malformed ID" }
             values[id] = value
         }
         return (1..count).map { values.getValue(it) }

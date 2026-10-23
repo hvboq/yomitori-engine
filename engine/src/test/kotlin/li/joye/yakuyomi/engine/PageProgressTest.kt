@@ -7,6 +7,38 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class PageProgressTest {
+    @Test fun captureRejectsTranslatedStateWithOnlyFormatOrControlText() {
+        for (value in listOf("\u200B", "\uFEFF", "\u200D", "\u202E\u2069", "\u0000\u0007", " \n\u00A0\u200B\t")) {
+            val translated = region("既知").apply { translatedText = value }
+            rejected { PageProgress.capture(1000, 1400, listOf(translated), listOf(RegionState.TRANSLATED)) }
+        }
+    }
+
+    @Test fun restoredTranslatedStateWithOnlyFormattingIsRejectedBeforeReconstruction() {
+        val valid = PageProgress.capture(
+            1000, 1400, listOf(region("既知").apply { translatedText = "이전 성공" }, region("")),
+            listOf(RegionState.TRANSLATED, RegionState.OCR_PENDING),
+        )
+        for (value in listOf("\u200B", "\uFEFF\u200D", " \u202E\u2069\u0001")) {
+            val corrupt = valid.copy(regions = valid.regions.mapIndexed { index, saved ->
+                if (index == 0) saved.copy(translatedText = value) else saved
+            })
+            rejected { corrupt.validateFor(1000, 1400) }
+            rejected { corrupt.toTextRegions() }
+            assertEquals("이전 성공", valid.regions[0].translatedText)
+        }
+    }
+
+    @Test fun translatedProgressPreservesVisibleTextWithJoinersExactly() {
+        for (value in listOf("한\u200B글\uFEFF", "می\u200Cروم", "\u2067مرحبا\u2069", "👩\u200D💻")) {
+            val translated = region("既知").apply { translatedText = value }
+            val saved = PageProgress.capture(1000, 1400, listOf(translated), listOf(RegionState.TRANSLATED))
+            saved.validateFor(1000, 1400)
+            assertEquals(value, saved.toTextRegions().single().translatedText)
+            assertEquals(value, saved.regions.single().translatedText)
+        }
+    }
+
     @Test fun explicitNoTextDetectionIsFinalButUnspecifiedEmptyStateIsInvalid() {
         val noText = PageProgress(1000, 1400, emptyList(), noTextDetected = true)
         noText.validateFor(1000, 1400)

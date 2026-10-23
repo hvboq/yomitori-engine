@@ -87,7 +87,7 @@ data class PageProgress(
             val unresolved = region.lines.any { it.text.isBlank() && !it.intentionallyKept }
             when (region.state) {
                 RegionState.TRANSLATED -> require(
-                    !unresolved && region.lines.none { it.intentionallyKept } && region.translatedText.isNotBlank(),
+                    !unresolved && region.lines.none { it.intentionallyKept } && region.translatedText.hasTranslationContent(),
                 ) { "Translated OCR progress contains unresolved or excluded text" }
                 RegionState.INTENTIONALLY_KEPT -> require(!unresolved) { "Kept OCR progress contains unresolved text" }
                 RegionState.OCR_PENDING -> require(unresolved && region.translatedText.isBlank()) {

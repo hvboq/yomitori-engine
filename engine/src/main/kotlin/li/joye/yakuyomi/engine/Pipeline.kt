@@ -175,8 +175,8 @@ class Pipeline(
                 null -> sources
                 else -> translator.translate(sources)
             }
-            check(translations.size == sources.size && translations.none { it.isBlank() }) {
-                "Incomplete translation: expected ${sources.size} nonempty results, received ${translations.size}"
+            check(translations.size == sources.size && translations.all { it.hasTranslationContent() }) {
+                "Incomplete translation: expected ${sources.size} usable results, received ${translations.size}"
             }
             textRegions.forEachIndexed { i, region -> region.translatedText = translations[i] }
             currentCoroutineContext().ensureActive()

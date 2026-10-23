@@ -76,7 +76,7 @@ class LlmTranslator(
         return try {
             val (raw, usage) = request(buildMessages(queries))
             val translations = TranslationResponseParser.parse(raw, queries.size).map { tr ->
-                (postProcess?.invoke(tr) ?: tr).also { require(it.isNotBlank()) { "Empty postprocessed translation" } }
+                (postProcess?.invoke(tr) ?: tr).also { require(it.hasTranslationContent()) { "Empty postprocessed translation" } }
             }
             TranslateResult(translations, usage, null, raw.take(220))
         } catch (cancelled: CancellationException) {
