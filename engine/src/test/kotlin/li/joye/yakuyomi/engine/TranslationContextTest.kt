@@ -222,9 +222,37 @@ class TranslationContextTest {
         assertEquals(contextFor(EngineConfig(translator = cfg)), TranslationContext.forPipeline(translator, ocr, null))
     }
 
+    @Test fun everyLegacyOcrFingerprintRemainsByteCompatibleWithThePreCandidatePolicy() {
+        val contexts = (0..50).map { value ->
+            val implicit = TranslationContext.forOcrPolicy(value)
+            assertEquals(implicit, TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.LEGACY_16))
+            implicit.semanticFingerprint
+        }
+        assertEquals("2947e8d3b0cf9719cd9743767fc80945e9354378ccb13d21956ed71fd47fa8a9", contexts[0])
+        val vector = MessageDigest.getInstance("SHA-256").digest(contexts.joinToString("\n").toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        // Frozen digest of all51 old fingerprints, independently computed before adding the policy.
+        assertEquals("0c0dd1b20c9f7f22ad13623c31902d7d09192adcc9598a8166e3167a927d9176", vector)
+    }
+
+    @Test fun onlyTheOptInContextPolicyChangesTheActualRecognitionContract() {
+        val base = EngineConfig(translator = koreanConfig())
+        val candidate = base.copy(ocr = base.ocr.copy(horizontalContextPolicy = HorizontalOcrContextPolicy.GUARDED_32))
+        assertNotEquals(contextFor(base), contextFor(candidate))
+        assertEquals(base.ocr, candidate.ocr.copy(horizontalContextPolicy = HorizontalOcrContextPolicy.LEGACY_16))
+        assertEquals(
+            TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.GUARDED_32),
+            TranslationContext.forOcrPolicy(-1, HorizontalOcrContextPolicy.GUARDED_32),
+        )
+        assertNotEquals(
+            TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.GUARDED_32),
+            TranslationContext.forOcrPolicy(1, HorizontalOcrContextPolicy.GUARDED_32),
+        )
+    }
+
     private fun contextFor(cfg: EngineConfig): TranslationContext? = TranslationContext.forPipeline(
         TranslationContext.fromTranslator(cfg.translator),
-        TranslationContext.forOcrPolicy(cfg.ocr.ignoreBubble),
+        TranslationContext.forOcrPolicy(cfg.ocr.ignoreBubble, cfg.ocr.horizontalContextPolicy),
         cfg.translator.filterText,
     )
 

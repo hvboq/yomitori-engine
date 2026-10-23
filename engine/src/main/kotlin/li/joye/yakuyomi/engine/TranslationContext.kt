@@ -22,10 +22,17 @@ data class TranslationContext(val semanticFingerprint: String) {
                 TranslationPrompt.messages(emptyList(), config).flatMap { listOf(it.role, it.content) },
         )
 
-        /** Recovery crop, probability, precision and concurrency changes preserve previous targets. */
-        fun forOcrPolicy(ignoreBubble: Int): TranslationContext = fingerprint(
-            listOf("ocr-intentional-filter-v1", ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0"),
-        )
+        /** Ordinary recovery/precision tuning preserves targets; the opt-in tail-selection policy differs. */
+        fun forOcrPolicy(
+            ignoreBubble: Int,
+            horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.LEGACY_16,
+        ): TranslationContext {
+            val fields = listOf("ocr-intentional-filter-v1", ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0")
+            return fingerprint(
+                if (horizontalContextPolicy == HorizontalOcrContextPolicy.LEGACY_16) fields else
+                    fields + "horizontal-white-context32-stemmed-ring-fallback16-v1",
+            )
+        }
 
         /** Use actual components, not the potentially different configuration used to assemble them. */
         fun forPipeline(

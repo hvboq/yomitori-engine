@@ -48,7 +48,8 @@ class Ocr(
     private val cfg: OcrConfig = OcrConfig(),
 ) : OcrRecognizer {
 
-    override val intentionalFilterContext: TranslationContext = TranslationContext.forOcrPolicy(cfg.ignoreBubble)
+    override val intentionalFilterContext: TranslationContext =
+        TranslationContext.forOcrPolicy(cfg.ignoreBubble, cfg.horizontalContextPolicy)
 
     /** 實際生效的精度組合："NCNN"（原 param：全 fp16／fp32 依 cfg）或 "NCNN-mixed"（無 adb 時由呼叫端寫進 log 確認）。 */
     val backend: String
@@ -180,14 +181,29 @@ class Ocr(
         currentCoroutineContext().ensureActive()
         // The rotated vertical strip needs more trailing CTC context: a real seven-kana line
         // lost its final い with 16px despite p>0.999, and retained it with 32px. This adds only
-        // white tensor columns, never source pixels or inferred characters. Horizontal stays 16px.
-        val original = infer(if (isVertical) stripToChwWithMargin(strip, 32) else stripToChw(strip))
+        // white tensor columns, never source pixels or inferred characters. Horizontal defaults16;
+        // the guarded32 policy is an explicit engine opt-in until native holdout validation.
+        var sourcePixels: IntArray? = null
+        fun pixels(): IntArray = sourcePixels ?: IntArray(strip.width * strip.height).also {
+            strip.getPixels(it, 0, strip.width, 0, 0, strip.width, strip.height)
+            sourcePixels = it
+        }
+        val selected = if (isVertical) {
+            OcrContextPrediction(infer(stripToChwWithMargin(strip, 32)), 32)
+        } else {
+            inferHorizontalOcrContext(
+                cfg.horizontalContextPolicy,
+                strip.width,
+                infer = { margin -> infer(stripToChwWithMargin(strip, margin)) },
+                hasStemmedRing = { hasLowerTerminalRingWithUpperStem(pixels(), strip.width, strip.height) },
+            )
+        }
+        val original = selected.result
         currentCoroutineContext().ensureActive()
         if (isVertical || original.first.isEmpty() || original.first.endsWith("。") || original.second < cfg.minProb) {
             return original
         }
-        val pixels = IntArray(strip.width * strip.height)
-        strip.getPixels(pixels, 0, strip.width, 0, 0, strip.width, strip.height)
+        val pixels = pixels()
         val circle = OcrTerminalPunctuation.findCircle(pixels, strip.width, strip.height) ?: return original
         val bodyStrip = if (circle.bodyEnd < strip.width) {
             Bitmap.createBitmap(strip, 0, 0, circle.bodyEnd, strip.height)
@@ -199,7 +215,7 @@ class Ocr(
         }
         val body = try {
             currentCoroutineContext().ensureActive()
-            infer(stripToChw(bodyStrip))
+            infer(stripToChwWithMargin(bodyStrip, selected.rightMargin))
         } finally {
             bodyStrip.recycle()
         }
@@ -299,7 +315,7 @@ class Ocr(
         }
         // Vertical rotation makes h the strip width. Reject before bitmap/warp allocation;
         // shrinking an overlong strip would silently discard recognition detail.
-        checkedOcrInputWidth(if (isV) h else w, if (isV) 32 else PAD_MARGIN)
+        if (isV) checkedOcrInputWidth(h, 32) else horizontalOcrRightMargin(w, cfg.horizontalContextPolicy)
 
         val src = floatArrayOf(
             pts[0].x, pts[0].y, pts[1].x, pts[1].y,
