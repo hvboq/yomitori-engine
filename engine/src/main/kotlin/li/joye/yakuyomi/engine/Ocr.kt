@@ -5,6 +5,8 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.util.Log
+import li.joye.yakuyomi.engine.OcrSelectionDiagnostics.EventType
+import li.joye.yakuyomi.engine.OcrSelectionDiagnostics.InferRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -45,8 +47,16 @@ import kotlin.math.roundToInt
 class Ocr(
     modelPath: String,
     private val dictionary: List<String>,
-    private val cfg: OcrConfig = OcrConfig(),
+    private val cfg: OcrConfig,
+    private val diagnostics: OcrSelectionDiagnostics?,
 ) : OcrRecognizer {
+
+    /** Preserve the ordinary API without exposing the opt-in diagnostic collector in its signature. */
+    constructor(
+        modelPath: String,
+        dictionary: List<String>,
+        cfg: OcrConfig = OcrConfig(),
+    ) : this(modelPath, dictionary, cfg, null)
 
     override val intentionalFilterContext: TranslationContext =
         TranslationContext.forOcrPolicy(cfg.ignoreBubble, cfg.horizontalContextPolicy, cfg.horizontalCropPolicy)
@@ -114,18 +124,74 @@ class Ocr(
         lines: List<TextLine>,
         bicubic: Boolean,
     ): Set<TextLine> = coroutineScope {
+        val call = diagnostics?.beginCall()
         val attempts = ocrRecoveryAttempts(cfg.stripPad, bicubic)
-        suspend fun recognizeLine(line: TextLine): TextLine? =
-            if (recognizeWithRecovery(line, attempts) { attempt, checkIgnore ->
-                recognizeOne(page, line, attempt.bicubic, attempt.stripPad, checkIgnore)
-            }) line else null
-        if (cfg.concurrent && lines.size > 1) {
-            val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
-            lines.map { line ->
-                async(Dispatchers.Default) { sem.withPermit { recognizeLine(line) } }
-            }.awaitAll().filterNotNull().toSet()
-        } else {
-            lines.mapNotNull { recognizeLine(it) }.toSet()
+        suspend fun recognizeLine(index: Int, line: TextLine): TextLine? {
+            val trace = call?.line(index)
+            if (trace == null) {
+                return if (recognizeWithRecovery(line, attempts) { attempt, checkIgnore ->
+                    recognizeOne(page, line, attempt.bicubic, attempt.stripPad, checkIgnore, null)
+                }) line else null
+            }
+            var kept = false
+            var failure: Throwable? = null
+            try {
+                kept = recognizeWithRecovery(line, attempts) { attempt, checkIgnore ->
+                    trace.startAttempt(attempt.stripPad, attempt.bicubic)
+                    val ignored = try {
+                        recognizeOne(page, line, attempt.bicubic, attempt.stripPad, checkIgnore, trace)
+                    } catch (error: Throwable) {
+                        trace.record {
+                            trace.event(EventType.ATTEMPT_END, reason = "error", errorClass = error.javaClass.name)
+                        }
+                        throw error
+                    }
+                    trace.record {
+                        trace.event(
+                            EventType.ATTEMPT_END,
+                            reason = when { ignored -> "ignored"; line.text.isNotBlank() -> "accepted"; else -> "blank" },
+                            text = line.text, direction = line.direction, accepted = line.text.isNotBlank(),
+                            intentionallyKept = ignored,
+                        )
+                    }
+                    ignored
+                }
+                return if (kept) line else null
+            } catch (error: Throwable) {
+                failure = error
+                throw error
+            } finally {
+                trace.record {
+                    trace.event(
+                        EventType.LINE_END,
+                        reason = when {
+                            failure != null -> "error"
+                            kept -> "ignored"
+                            trace.attemptIndex < 0 -> "preexisting"
+                            line.text.isNotBlank() -> "accepted"
+                            else -> "exhausted"
+                        },
+                        text = line.text, direction = line.direction, accepted = line.text.isNotBlank(),
+                        intentionallyKept = kept, errorClass = failure?.javaClass?.name,
+                    )
+                }
+            }
+        }
+        var failure: Throwable? = null
+        try {
+            if (cfg.concurrent && lines.size > 1) {
+                val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
+                lines.mapIndexed { index, line ->
+                    async(Dispatchers.Default) { sem.withPermit { recognizeLine(index, line) } }
+                }.awaitAll().filterNotNull().toSet()
+            } else {
+                lines.mapIndexedNotNull { index, line -> recognizeLine(index, line) }.toSet()
+            }
+        } catch (error: Throwable) {
+            failure = error
+            throw error
+        } finally {
+            call?.finish(failure)
         }
     }
 
@@ -151,22 +217,50 @@ class Ocr(
         bicubic: Boolean,
         stripPad: Int,
         checkIgnore: Boolean,
+        trace: OcrSelectionDiagnostics.LineTrace?,
     ): Boolean {
         currentCoroutineContext().ensureActive()
         // ★ 先外擴、再 sortPnts：sortPnts 定的點序是 warp 要的，擴完才排才不會亂序（擴張本身不改直/橫書判定）。
         val quad = if (stripPad > 0) expandQuad(line.quad, stripPad, page.width, page.height) else line.quad
         val (ordered, isV) = sortPnts(quad)
         line.direction = if (isV) "v" else "h"
-        val strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic) ?: return false
+        val strip = transformedRegion(page, ordered, isV, cfg.textHeight, bicubic)
+        if (strip == null) {
+            recordCrop(trace, ordered, stripPad, bicubic, line.direction, null)
+            return false
+        }
         try {
+            recordCrop(trace, ordered, stripPad, bicubic, line.direction, strip)
             if (checkIgnore && cfg.ignoreBubble in 1..50 && isIgnore(strip, cfg.ignoreBubble)) {
                 return true
             }
-            val (text, prob) = inferWithTerminalPunctuation(strip, isV)
+            val (text, prob) = inferWithTerminalPunctuation(strip, isV, trace)
             if (prob >= cfg.minProb) line.text = text  // 低信心誤讀 → 丟
             return false
         } finally {
             strip.recycle()
+        }
+    }
+
+    private fun recordCrop(
+        trace: OcrSelectionDiagnostics.LineTrace?,
+        ordered: List<Pt>,
+        stripPad: Int,
+        bicubic: Boolean,
+        direction: String,
+        strip: Bitmap?,
+    ) {
+        trace?.record {
+            trace.event(
+                EventType.CROP, reason = if (strip == null) "warp-null" else "warped",
+                stripPad = stripPad, bicubic = bicubic, direction = direction,
+                stripWidth = strip?.width, stripHeight = strip?.height,
+                quadSha256 = OcrSelectionDiagnostics.floatBitsSha256(
+                    FloatArray(ordered.size * 2) { index ->
+                        if (index % 2 == 0) ordered[index / 2].x else ordered[index / 2].y
+                    },
+                ),
+            )
         }
     }
 
@@ -177,7 +271,11 @@ class Ocr(
      * so changing crop width cannot silently change a real は/ば/ぱ or any other body character.
      * Vertical/art/clipped/ambiguous marks retain the original model result.
      */
-    private suspend fun inferWithTerminalPunctuation(strip: Bitmap, isVertical: Boolean): Pair<String, Float> {
+    private suspend fun inferWithTerminalPunctuation(
+        strip: Bitmap,
+        isVertical: Boolean,
+        trace: OcrSelectionDiagnostics.LineTrace?,
+    ): Pair<String, Float> {
         currentCoroutineContext().ensureActive()
         // The rotated vertical strip needs more trailing CTC context: a real seven-kana line
         // lost its final い with 16px despite p>0.999, and retained it with 32px. This adds only
@@ -189,22 +287,68 @@ class Ocr(
             sourcePixels = it
         }
         val selected = if (isVertical) {
-            OcrContextPrediction(infer(stripToChwWithMargin(strip, 32)), 32)
+            trace?.contextRole(32)
+            OcrContextPrediction(inferObserved(stripToChwWithMargin(strip, 32), trace, InferRole.PRIMARY, 32), 32)
         } else {
             inferHorizontalOcrContext(
                 cfg.horizontalContextPolicy,
                 strip.width,
-                infer = { margin -> infer(stripToChwWithMargin(strip, margin)) },
-                hasStemmedRing = { hasLowerTerminalRingWithUpperStem(pixels(), strip.width, strip.height) },
+                infer = { margin ->
+                    val role = trace?.contextRole(margin) ?: InferRole.PRIMARY
+                    inferObserved(stripToChwWithMargin(strip, margin), trace, role, margin)
+                },
+                hasStemmedRing = {
+                    val found = hasLowerTerminalRingWithUpperStem(pixels(), strip.width, strip.height)
+                    trace?.stemEvaluated(found)
+                    found
+                },
             )
         }
         val original = selected.result
+        trace?.record {
+            val requested = if (isVertical) 32 else when (cfg.horizontalContextPolicy) {
+                HorizontalOcrContextPolicy.LEGACY_16 -> 16
+                HorizontalOcrContextPolicy.GUARDED_32 -> 32
+                HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC -> 48
+            }
+            trace.event(
+                EventType.CONTEXT,
+                reason = when {
+                    trace.contextCalls > 1 -> "stem-legacy16"
+                    trace.firstMargin != requested -> "capacity-legacy16"
+                    else -> "primary"
+                },
+                requestedMargin = requested, actualMargin = trace.firstMargin, selectedMargin = selected.rightMargin,
+                stemEvaluation = trace.stemEvaluation, text = original.first, probabilityBits = original.second.toRawBits(),
+            )
+        }
         currentCoroutineContext().ensureActive()
         if (isVertical || original.first.isEmpty() || original.first.endsWith("。") || original.second < cfg.minProb) {
+            trace?.record {
+                trace.event(
+                    EventType.TERMINAL,
+                    reason = when {
+                        isVertical -> "vertical"
+                        original.first.isEmpty() -> "empty"
+                        original.first.endsWith("。") -> "already-full-stop"
+                        else -> "low-probability"
+                    },
+                    text = original.first, probabilityBits = original.second.toRawBits(),
+                )
+            }
             return original
         }
         val pixels = pixels()
-        val circle = OcrTerminalPunctuation.findCircle(pixels, strip.width, strip.height) ?: return original
+        val circle = OcrTerminalPunctuation.findCircle(pixels, strip.width, strip.height)
+        if (circle == null) {
+            trace?.record {
+                trace.event(
+                    EventType.TERMINAL, reason = "no-circle", text = original.first,
+                    probabilityBits = original.second.toRawBits(),
+                )
+            }
+            return original
+        }
         val bodyStrip = if (circle.bodyEnd < strip.width) {
             Bitmap.createBitmap(strip, 0, 0, circle.bodyEnd, strip.height)
         } else {
@@ -215,19 +359,76 @@ class Ocr(
         }
         val body = try {
             currentCoroutineContext().ensureActive()
-            infer(stripToChwWithMargin(bodyStrip, selected.rightMargin))
+            inferObserved(stripToChwWithMargin(bodyStrip, selected.rightMargin), trace, InferRole.BODY, selected.rightMargin)
         } finally {
             bodyStrip.recycle()
         }
         currentCoroutineContext().ensureActive()
-        if (body.second < cfg.minProb) return original
-        val corrected = OcrTerminalPunctuation.reconcile(original.first, body.first) ?: return original
+        if (body.second < cfg.minProb) {
+            recordBodyDecision(trace, original, body, null, circle.bodyEnd, strip.width, "body-low-probability")
+            return original
+        }
+        val corrected = OcrTerminalPunctuation.reconcile(original.first, body.first)
+        if (corrected == null) {
+            recordBodyDecision(trace, original, body, null, circle.bodyEnd, strip.width, "body-prefix-rejected")
+            return original
+        }
         EngineTrace.log("ocr.terminal-circle recovered width=${strip.width} bodyEnd=${circle.bodyEnd}")
+        recordBodyDecision(trace, original, body, corrected, circle.bodyEnd, strip.width, "circle-corrected")
         return corrected to minOf(original.second, body.second)
+    }
+
+    private fun recordBodyDecision(
+        trace: OcrSelectionDiagnostics.LineTrace?,
+        original: Pair<String, Float>,
+        body: Pair<String, Float>,
+        corrected: String?,
+        bodyEnd: Int,
+        stripWidth: Int,
+        reason: String,
+    ) {
+        trace?.record {
+            trace.event(
+                EventType.TERMINAL, reason = reason, bodyMode = if (bodyEnd < stripWidth) "crop" else "remove-component",
+                bodyEnd = bodyEnd, originalText = original.first, bodyText = body.first, correctedText = corrected,
+                text = corrected ?: original.first,
+                probabilityBits = (if (corrected == null) original.second else minOf(original.second, body.second)).toRawBits(),
+            )
+        }
     }
 
     /** 前處理好的一條：[chw]=[3,h,w]。 */
     private class Chw(val chw: FloatArray, val w: Int, val h: Int)
+
+    /** Observation wraps, but never replaces or replays, the reflection-compatible infer(Chw). */
+    private fun inferObserved(
+        x: Chw,
+        trace: OcrSelectionDiagnostics.LineTrace?,
+        role: InferRole,
+        margin: Int,
+    ): Pair<String, Float> {
+        val hash = trace.captureIfEnabled { OcrSelectionDiagnostics.floatBitsSha256(x.chw) }
+        trace?.nativeStarted()
+        val result = try {
+            infer(x)
+        } catch (error: Throwable) {
+            trace?.record {
+                trace.event(
+                    EventType.INFER, role = role, actualMargin = margin, inputWidth = x.w, inputHeight = x.h,
+                    chwSha256 = hash, reason = "error", errorClass = error.javaClass.name,
+                )
+            }
+            throw error
+        }
+        trace?.nativeCompleted()
+        trace?.record {
+            trace.event(
+                EventType.INFER, role = role, actualMargin = margin, inputWidth = x.w, inputHeight = x.h,
+                chwSha256 = hash, reason = "completed", text = result.first, probabilityBits = result.second.toRawBits(),
+            )
+        }
+        return result
+    }
 
     /**
      * 一條 → (text, prob)。T=floor(W/4)−1（backbone 下採樣，parity 逐寬驗過），PE 用共用正弦表的前 T 列；JNI 回每時步
