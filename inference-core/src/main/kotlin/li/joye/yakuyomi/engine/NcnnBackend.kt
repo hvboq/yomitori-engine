@@ -185,6 +185,75 @@ object NcnnBackend {
 
     external fun releaseNet(handle: Long)
 
+    private external fun createNetLoadDiagnosticNative(
+        paramPath: String,
+        binPath: String,
+        numThreads: Int,
+        fp16Storage: Boolean,
+        fp16Arith: Boolean,
+        useEx: Boolean,
+        disableWinograd: Boolean,
+        output: LongArray,
+    ): Long
+
+    private external fun readNetOptionsDiagnosticNative(handle: Long, output: LongArray)
+
+    private external fun releaseNetLoadDiagnosticNative(handle: Long, output: LongArray)
+
+    /**
+     * A separate direct-backend experiment, not a hook inside Detector/Ocr/Inpainter constructors.
+     * Production native entries and their defaults are unchanged. [useEx] selects the existing
+     * extended-option rules; otherwise thread/precision arguments are ignored. Only this opt-in
+     * entry can disable Winograd. SimpleOMP initialization happens before the JNI sample bracket.
+     */
+    @NcnnLoadDiagnosticApi
+    fun createNetLoadDiagnostic(
+        paramPath: String,
+        binPath: String,
+        numThreads: Int = 0,
+        fp16Storage: Boolean = true,
+        fp16Arith: Boolean = true,
+        useEx: Boolean = false,
+        disableWinograd: Boolean = false,
+    ): NcnnDiagnosticNet {
+        require(paramPath.isNotBlank() && paramPath.length <= 4096 && '\u0000' !in paramPath)
+        require(binPath.isNotBlank() && binPath.length <= 4096 && '\u0000' !in binPath)
+        require(numThreads in 0..4096) { "Unbounded diagnostic thread count" }
+        check(available) { "NCNN backend is unavailable" }
+        val output = LongArray(NcnnLoadDiagnosticCodec.LOAD_LONGS)
+        ensureThreadPool()
+        val handle = createNetLoadDiagnosticNative(
+            paramPath, binPath, numThreads, fp16Storage, fp16Arith, useEx, disableWinograd, output,
+        )
+        var transferred = false
+        try {
+            val report = NcnnLoadDiagnosticCodec.decodeLoad(output, handle != 0L)
+            val owner = NcnnDiagnosticNet(
+                handle,
+                report,
+                object : NcnnDiagnosticReleaser {
+                    override fun release(handle: Long) = releaseNet(handle)
+                    override fun releaseWithReport(handle: Long, output: LongArray) =
+                        releaseNetLoadDiagnosticNative(handle, output)
+                },
+            )
+            transferred = true
+            return owner
+        } finally {
+            // Includes malformed native output, DTO/owner allocation and fatal decoding failures.
+            if (!transferred && handle != 0L) releaseNet(handle)
+        }
+    }
+
+    /** Read-only observation; the caller must keep the owning Net alive for the whole call. */
+    @NcnnLoadDiagnosticApi
+    fun readNetOptionsDiagnostic(handle: Long): NcnnNetOptions {
+        require(handle != 0L) { "Cannot inspect a null Net" }
+        val output = LongArray(NcnnLoadDiagnosticCodec.OPTIONS_LONGS)
+        readNetOptionsDiagnosticNative(handle, output)
+        return NcnnLoadDiagnosticCodec.decodeOptions(output)
+    }
+
     private external fun cpuSupportsFp16Native(): Boolean
 
     /** 這顆 CPU 有 fp16 storage/arithmetic（arm82 asimdhp）；OCR 混合精度 param 只在此為 true 時才能用（見 :engine 的 `Ocr`）。 */

@@ -482,3 +482,197 @@ Java_li_joye_yakuyomi_engine_NcnnBackend_ocrCtcTopKDiagnosticNative(
         return t;
     }
 }
+
+// Independent opt-in load observations. No production create/release body calls these helpers.
+#include <malloc.h>
+#include <time.h>
+#include "c_api.h"
+
+namespace {
+constexpr size_t LOAD_DIAG_OPTIONS = 22;
+constexpr size_t LOAD_DIAG_SAMPLE = 8 + LOAD_DIAG_OPTIONS;
+constexpr size_t LOAD_DIAG_HEADER = 10;
+constexpr size_t LOAD_DIAG_LONGS = LOAD_DIAG_HEADER + 6 * LOAD_DIAG_SAMPLE;
+constexpr size_t RELEASE_DIAG_HEADER = 5;
+constexpr size_t RELEASE_DIAG_LONGS = RELEASE_DIAG_HEADER + 2 * LOAD_DIAG_SAMPLE;
+constexpr size_t OPTIONS_DIAG_HEADER = 3;
+constexpr size_t OPTIONS_DIAG_LONGS = OPTIONS_DIAG_HEADER + LOAD_DIAG_OPTIONS;
+
+void loadDiagnosticException(JNIEnv* env, const char* type, const char* message) {
+    if (env->ExceptionCheck()) return;
+    jclass klass = env->FindClass(type);
+    if (klass != nullptr) {
+        env->ThrowNew(klass, message);
+        env->DeleteLocalRef(klass);
+    }
+}
+
+bool loadDiagnosticOutput(JNIEnv* env, jlongArray output, size_t expected) {
+    if (output != nullptr && env->GetArrayLength(output) == static_cast<jsize>(expected)) return true;
+    loadDiagnosticException(env, "java/lang/IllegalArgumentException", "Invalid native load diagnostic output");
+    return false;
+}
+
+class LoadDiagnosticUtf {
+public:
+    LoadDiagnosticUtf(JNIEnv* env, jstring source) : env_(env), source_(source), chars_(nullptr) {
+        if (source == nullptr || env->GetStringLength(source) > 4096) {
+            loadDiagnosticException(env, "java/lang/IllegalArgumentException", "Invalid diagnostic model path");
+            return;
+        }
+        chars_ = env->GetStringUTFChars(source, nullptr);
+    }
+    ~LoadDiagnosticUtf() {
+        if (chars_ != nullptr) env_->ReleaseStringUTFChars(source_, chars_);
+    }
+    LoadDiagnosticUtf(const LoadDiagnosticUtf&) = delete;
+    LoadDiagnosticUtf& operator=(const LoadDiagnosticUtf&) = delete;
+    const char* get() const { return chars_; }
+private:
+    JNIEnv* env_;
+    jstring source_;
+    const char* chars_;
+};
+
+jlong loadDiagnosticClock() {
+    timespec value{};
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0;
+    return static_cast<jlong>(value.tv_sec) * 1000000000LL + value.tv_nsec;
+}
+
+void loadDiagnosticOptions(jlong* out, const ncnn::Option& opt) {
+    out[0] = opt.num_threads;
+    out[1] = opt.openmp_blocktime;
+    out[2] = opt.lightmode;
+    out[3] = opt.use_winograd_convolution;
+    out[4] = opt.use_winograd23_convolution;
+    out[5] = opt.use_winograd43_convolution;
+    out[6] = opt.use_winograd63_convolution;
+    out[7] = opt.use_sgemm_convolution;
+    out[8] = opt.use_packing_layout;
+    out[9] = opt.use_fp16_packed;
+    out[10] = opt.use_fp16_storage;
+    out[11] = opt.use_fp16_arithmetic;
+    out[12] = opt.use_bf16_storage;
+    out[13] = opt.use_bf16_packed;
+    out[14] = opt.use_int8_inference;
+    out[15] = opt.use_int8_packed;
+    out[16] = opt.use_int8_storage;
+    out[17] = opt.use_int8_arithmetic;
+    out[18] = opt.use_local_pool_allocator;
+    out[19] = opt.use_mapped_model_loading;
+    out[20] = opt.use_a53_a55_optimized_kernel;
+    out[21] = opt.use_vulkan_compute;
+}
+
+void loadDiagnosticSample(jlong* out, jint stage, const ncnn::Net* net) {
+    out[0] = stage;
+    out[1] = loadDiagnosticClock();
+    const struct mallinfo heap = mallinfo();
+    out[3] = static_cast<jlong>(heap.uordblks);
+    out[4] = static_cast<jlong>(heap.arena);
+    out[5] = static_cast<jlong>(heap.hblkhd);
+    out[6] = static_cast<jlong>(heap.fordblks);
+    out[7] = net != nullptr ? 1 : 0;
+    if (net != nullptr) loadDiagnosticOptions(out + 8, net->opt);
+    out[2] = loadDiagnosticClock();
+}
+
+void loadDiagnosticVersions(jlong* out) {
+    out[0] = 1;
+    out[1] = NCNN_VERSION_NUMBER;
+    out[2] = ncnn_version_number();
+}
+} // namespace
+
+// Reports a direct backend construction with the same option rules. Existing production entry
+// points stay separate so they perform no diagnostic allocation, branch, clock or heap sampling.
+extern "C" JNIEXPORT jlong JNICALL
+Java_li_joye_yakuyomi_engine_NcnnBackend_createNetLoadDiagnosticNative(
+        JNIEnv* env, jobject, jstring paramPath, jstring binPath, jint numThreads,
+        jboolean fp16Storage, jboolean fp16Arith, jboolean useEx,
+        jboolean disableWinograd, jlongArray output) {
+    if (!loadDiagnosticOutput(env, output, LOAD_DIAG_LONGS)) return 0;
+    if (numThreads < 0 || numThreads > 4096) {
+        loadDiagnosticException(env, "java/lang/IllegalArgumentException", "Invalid diagnostic thread count");
+        return 0;
+    }
+    LoadDiagnosticUtf param(env, paramPath);
+    if (param.get() == nullptr || env->ExceptionCheck()) return 0;
+    LoadDiagnosticUtf bin(env, binPath);
+    if (bin.get() == nullptr || env->ExceptionCheck()) return 0;
+    std::array<jlong, LOAD_DIAG_LONGS> data{};
+    loadDiagnosticVersions(data.data());
+    loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER, 1, nullptr);
+    std::unique_ptr<ncnn::Net> net(new (std::nothrow) ncnn::Net());
+    if (!net) {
+        loadDiagnosticException(env, "java/lang/OutOfMemoryError", "Cannot allocate diagnostic Net");
+        return 0;
+    }
+    loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + LOAD_DIAG_SAMPLE, 2, net.get());
+    net->opt.use_local_pool_allocator = false;
+    if (useEx) {
+        if (numThreads > 0) net->opt.num_threads = numThreads;
+        if (!fp16Storage) {
+            net->opt.use_fp16_packed = false;
+            net->opt.use_fp16_storage = false;
+            net->opt.use_bf16_storage = false;
+        }
+        if (!fp16Arith) net->opt.use_fp16_arithmetic = false;
+    }
+    if (disableWinograd) net->opt.use_winograd_convolution = false;
+    loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + 2 * LOAD_DIAG_SAMPLE, 3, net.get());
+    const int paramResult = net->load_param(param.get());
+    loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + 3 * LOAD_DIAG_SAMPLE, 4, net.get());
+    // Match the existing loader, which calls load_model even after a load_param error.
+    const int modelResult = net->load_model(bin.get());
+    loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + 4 * LOAD_DIAG_SAMPLE, 5, net.get());
+    const bool loaded = paramResult == 0 && modelResult == 0;
+    data[3] = paramResult;
+    data[4] = modelResult;
+    data[5] = loaded ? 5 : 6;
+    data[6] = loaded ? 1 : 0;
+    data[7] = useEx ? 1 : 0;
+    data[8] = disableWinograd ? 1 : 0;
+    if (!loaded) {
+        net.reset();
+        loadDiagnosticSample(data.data() + LOAD_DIAG_HEADER + 5 * LOAD_DIAG_SAMPLE, 6, nullptr);
+    }
+    env->SetLongArrayRegion(output, 0, static_cast<jsize>(data.size()), data.data());
+    // On a failed Java copy the Net remains owned here; no inaccessible pointer leaks.
+    if (env->ExceptionCheck() || !loaded) return 0;
+    return reinterpret_cast<jlong>(net.release());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_li_joye_yakuyomi_engine_NcnnBackend_readNetOptionsDiagnosticNative(
+        JNIEnv* env, jobject, jlong handle, jlongArray output) {
+    if (!loadDiagnosticOutput(env, output, OPTIONS_DIAG_LONGS)) return;
+    if (handle == 0) {
+        loadDiagnosticException(env, "java/lang/IllegalArgumentException", "Cannot inspect a null Net");
+        return;
+    }
+    std::array<jlong, OPTIONS_DIAG_LONGS> data{};
+    loadDiagnosticVersions(data.data());
+    loadDiagnosticOptions(data.data() + OPTIONS_DIAG_HEADER, reinterpret_cast<ncnn::Net*>(handle)->opt);
+    env->SetLongArrayRegion(output, 0, static_cast<jsize>(data.size()), data.data());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_li_joye_yakuyomi_engine_NcnnBackend_releaseNetLoadDiagnosticNative(
+        JNIEnv* env, jobject, jlong handle, jlongArray output) {
+    // Ownership is accepted immediately: even malformed output or Java exceptions delete once.
+    std::unique_ptr<ncnn::Net> net(reinterpret_cast<ncnn::Net*>(handle));
+    if (!loadDiagnosticOutput(env, output, RELEASE_DIAG_LONGS)) return;
+    if (!net) {
+        loadDiagnosticException(env, "java/lang/IllegalArgumentException", "Cannot release a null diagnostic Net");
+        return;
+    }
+    std::array<jlong, RELEASE_DIAG_LONGS> data{};
+    loadDiagnosticVersions(data.data());
+    data[3] = 2;
+    loadDiagnosticSample(data.data() + RELEASE_DIAG_HEADER, 7, net.get());
+    net.reset();
+    loadDiagnosticSample(data.data() + RELEASE_DIAG_HEADER + LOAD_DIAG_SAMPLE, 8, nullptr);
+    env->SetLongArrayRegion(output, 0, static_cast<jsize>(data.size()), data.data());
+}
