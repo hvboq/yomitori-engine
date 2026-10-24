@@ -176,13 +176,8 @@ object Renderer {
 
     /** Check actual glyph ink, including outlines and the current rotation/scale, before drawing. */
     private fun drawTextInsidePage(canvas: Canvas, text: String, x: Float, baseline: Float, paint: Paint, allowed: RectF? = null, forbidden: List<RectF> = emptyList()) {
-        val ink = textInkPath(text, x, baseline, paint)
-        if (!ink.isEmpty) {
-            @Suppress("DEPRECATION")
-            val transform = canvas.matrix
-            ink.transform(transform)
-            val bounds = RectF()
-            ink.computeBounds(bounds, true)
+        val bounds = transformedInkBounds(canvas, text, x, baseline, paint)
+        if (bounds != null) {
             check(bounds.left >= 0f && bounds.top >= 0f && bounds.right <= canvas.width && bounds.bottom <= canvas.height) {
                 "Translation glyphs or outline extend beyond the page"
             }
@@ -195,6 +190,27 @@ object Renderer {
         }
         canvas.drawText(text, x, baseline, paint)
     }
+
+    private fun transformedInkBounds(canvas: Canvas, text: String, x: Float, baseline: Float, paint: Paint): RectF? {
+        val ink = textInkPath(text, x, baseline, paint)
+        if (ink.isEmpty) return null
+        @Suppress("DEPRECATION")
+        val transform = canvas.matrix
+        ink.transform(transform)
+        return RectF().also { ink.computeBounds(it, true) }
+    }
+
+    /** Use exactly the final draw guard's ink, transforms and constraints while selecting a size. */
+    private fun textFitsInsidePage(canvas: Canvas, text: String, x: Float, baseline: Float, paint: Paint, allowed: RectF? = null, forbidden: List<RectF> = emptyList()): Boolean {
+        val bounds = transformedInkBounds(canvas, text, x, baseline, paint) ?: return true
+        return bounds.left >= 0f && bounds.top >= 0f && bounds.right <= canvas.width && bounds.bottom <= canvas.height &&
+            (allowed == null || allowed.contains(bounds)) && forbidden.none { RectF.intersects(it, bounds) }
+    }
+
+    private fun fitInkAtOrBelow(preferred: Int, minimum: Int, fits: (Int) -> Boolean): Int =
+        // Keep the existing final guard and its precise failure if even the readable minimum
+        // cannot fit. A smaller candidate must satisfy both layout and actual ink constraints.
+        (preferred downTo minimum).firstOrNull(fits) ?: preferred
 
     /** 文字色 (fill, outline)：auto＝取去字後背景亮度（暗底白字、亮底黑字，對齊 parity auto_colors）；mono＝黑字白邊。 */
     private fun textColors(page: Bitmap, r: TextRegion, cfg: RenderConfig): Pair<Int, Int> {
@@ -233,34 +249,47 @@ object Renderer {
         }
         val bw = (x1 - x0) * cfg.expandW         // 寬：放大後的文字框寬
         val colRoom = (y1 - y0) * cfg.expandH    // 直欄可用高（從文字框頂往下）
-        val size = fittingFontSize(cfg.fontSizeMin, min(colRoom.toInt(), cfg.fontSizeMax), cfg.fontScale) { s ->
+        fun fitsLayout(s: Int): Boolean {
             val lh = s * 1.05f; val cw = s * 1.1f
             val cpc = maxOf(1, (colRoom / lh).toInt() - cfg.colTrim)
             val columns = columnsAt(cpc)
-            columns.size * cw <= bw && columns.maxOf { it.size } * lh <= colRoom
+            return columns.size * cw <= bw && columns.maxOf { it.size } * lh <= colRoom
         }
-        fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
-        stroke.strokeWidth = maxOf(2f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))  // 描邊隨字級；壓畫面區用更粗白邊
-        val lh = size * 1.05f; val cw = size * 1.1f
-        val cpc = maxOf(1, (colRoom / lh).toInt() - cfg.colTrim)
-        val columns = columnsAt(cpc)
-        val cols = columns.size
-        val tcx = (x0 + x1) / 2f                  // 定位：水平置中於文字框中心
-        val rightCx = tcx + cols * cw / 2f - cw / 2f
-        val blockH = columns.maxOf { it.size } * lh // 垂直置中：以最長欄格數為塊高，置中於框
-        val startCy = (y0 + y1) / 2f - blockH / 2f
-        for (col in 0 until cols) {
-            val cx = rightCx - col * cw
-            var cy = startCy
-            for (cell in columns[col]) {
-                if (cell.length in 2..MAX_TCY && cell.all(::isTcyChar)) {
-                    drawTateChuYoko(canvas, cell, cx, cy + lh / 2f, cw, fill, stroke, cfg.fontBorder, forbidden)
-                } else {
-                    drawCharVertical(canvas, cell, cx, cy + lh / 2f, fill, stroke, cfg.fontBorder, forbidden)
+        fun configureSize(size: Int) {
+            fill.textSize = size.toFloat(); stroke.textSize = size.toFloat()
+            stroke.strokeWidth = maxOf(2f, size * (if (onArt) cfg.artStrokeRatio else STROKE_RATIO))
+        }
+        fun visitCells(size: Int, draw: Boolean): Boolean {
+            val lh = size * 1.05f; val cw = size * 1.1f
+            val cpc = maxOf(1, (colRoom / lh).toInt() - cfg.colTrim)
+            val columns = columnsAt(cpc)
+            val cols = columns.size
+            val tcx = (x0 + x1) / 2f
+            val rightCx = tcx + cols * cw / 2f - cw / 2f
+            val blockH = columns.maxOf { it.size } * lh
+            val startCy = (y0 + y1) / 2f - blockH / 2f
+            for (col in 0 until cols) {
+                val cx = rightCx - col * cw
+                var cy = startCy
+                for (cell in columns[col]) {
+                    val fits = if (cell.length in 2..MAX_TCY && cell.all(::isTcyChar)) {
+                        drawTateChuYoko(canvas, cell, cx, cy + lh / 2f, cw, fill, stroke, cfg.fontBorder, forbidden, draw)
+                    } else {
+                        drawCharVertical(canvas, cell, cx, cy + lh / 2f, fill, stroke, cfg.fontBorder, forbidden, draw)
+                    }
+                    if (!fits) return false
+                    cy += lh
                 }
-                cy += lh
             }
+            return true
         }
+        val preferred = fittingFontSize(cfg.fontSizeMin, min(colRoom.toInt(), cfg.fontSizeMax), cfg.fontScale, ::fitsLayout)
+        val size = fitInkAtOrBelow(preferred, cfg.fontSizeMin) { candidate ->
+            configureSize(candidate)
+            fitsLayout(candidate) && visitCells(candidate, draw = false)
+        }
+        configureSize(size)
+        visitCells(size, draw = true)
     }
 
     /**
@@ -309,18 +338,24 @@ object Renderer {
     }
 
     /** 縱中橫：把短 ASCII 串在一個直排格內水平並排、置中於欄心；超出格寬只橫向壓縮（高度不變、與鄰字視覺一致）。 */
-    private fun drawTateChuYoko(canvas: Canvas, group: String, cx: Float, cyc: Float, cellW: Float, fill: Paint, stroke: Paint, border: Boolean, forbidden: List<RectF> = emptyList()) {
+    private fun drawTateChuYoko(canvas: Canvas, group: String, cx: Float, cyc: Float, cellW: Float, fill: Paint, stroke: Paint, border: Boolean, forbidden: List<RectF> = emptyList(), draw: Boolean = true): Boolean {
         val w = fill.measureText(group)
         val fm = fill.fontMetrics
         val baseline = cyc - (fm.ascent + fm.descent) / 2f
         val target = cellW * 0.92f
         val scaleX = if (w > target) target / w else 1f
         canvas.save()
-        if (scaleX != 1f) canvas.scale(scaleX, 1f, cx, baseline)  // 只橫向縮、繞欄心
-        val tx = cx - w / 2f
-        if (border) drawTextInsidePage(canvas, group, tx, baseline, stroke, forbidden = forbidden)
-        drawTextInsidePage(canvas, group, tx, baseline, fill, forbidden = forbidden)
-        canvas.restore()
+        try {
+            if (scaleX != 1f) canvas.scale(scaleX, 1f, cx, baseline)
+            val tx = cx - w / 2f
+            if (!draw) return (!border || textFitsInsidePage(canvas, group, tx, baseline, stroke, forbidden = forbidden)) &&
+                textFitsInsidePage(canvas, group, tx, baseline, fill, forbidden = forbidden)
+            if (border) drawTextInsidePage(canvas, group, tx, baseline, stroke, forbidden = forbidden)
+            drawTextInsidePage(canvas, group, tx, baseline, fill, forbidden = forbidden)
+            return true
+        } finally {
+            canvas.restore()
+        }
     }
 
     /** 橫排：列上→下、字左→右、向上對齊；大小填滿放大後的文字框。 */
@@ -338,31 +373,37 @@ object Renderer {
             val room = bw - if (allowed != null && cfg.fontBorder) stroke.strokeWidth else 0f
             return horizontalWrapWidth(room, size, cfg.rowTrim)
         }
-        fun fitsVerifiedBand(lines: List<String>): Boolean {
-            if (allowed == null) return true
+        fun fitsInk(lines: List<String>, includePage: Boolean): Boolean {
+            if (allowed == null && !includePage) return true
             val lh = horizontalLineHeight(fill)
             val fm = fill.fontMetrics
             var baseline = (y0 + y1) / 2f - lines.size * lh / 2f + (lh - fm.descent - fm.ascent) / 2f
             for (line in lines) {
                 val tx = (x0 + x1) / 2f - fill.measureText(line) / 2f
                 for (paint in if (cfg.fontBorder) listOf(fill, stroke) else listOf(fill)) {
+                    if (includePage) {
+                        if (!textFitsInsidePage(canvas, line, tx, baseline, paint, allowed, forbidden)) return false
+                        continue
+                    }
                     val ink = textInkPath(line, tx, baseline, paint)
                     if (!ink.isEmpty) {
                         val bounds = RectF()
                         ink.computeBounds(bounds, true)
-                        if (!allowed.contains(bounds)) return false
+                        if (allowed != null && !allowed.contains(bounds)) return false
                     }
                 }
                 baseline += lh
             }
             return true
         }
-        val size = fittingFontSize(cfg.fontSizeMin, min(rowRoom.toInt(), cfg.fontSizeMax), cfg.fontScale) { s ->
+        fun fitsLayout(s: Int, includePage: Boolean): Boolean {
             configureSize(s)
             val ls = wrapTranslation(text, wrapWidth(s), fill::measureText)
             val maxW = ls.maxOfOrNull { fill.measureText(it) } ?: 0f
-            ls.size * horizontalLineHeight(fill) <= rowRoom && maxW <= bw && fitsVerifiedBand(ls)
+            return ls.size * horizontalLineHeight(fill) <= rowRoom && maxW <= bw && fitsInk(ls, includePage)
         }
+        val preferred = fittingFontSize(cfg.fontSizeMin, min(rowRoom.toInt(), cfg.fontSizeMax), cfg.fontScale) { fitsLayout(it, includePage = false) }
+        val size = fitInkAtOrBelow(preferred, cfg.fontSizeMin) { fitsLayout(it, includePage = true) }
         configureSize(size)
         val lines = wrapTranslation(text, wrapWidth(size), fill::measureText)
         val lh = horizontalLineHeight(fill)
@@ -381,15 +422,21 @@ object Renderer {
         maxOf(paint.textSize * 1.18f, it.descent - it.ascent + it.leading)
     }
 
-    private fun drawCharVertical(canvas: Canvas, s: String, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean, forbidden: List<RectF> = emptyList()) {
+    private fun drawCharVertical(canvas: Canvas, s: String, cx: Float, cyc: Float, fill: Paint, stroke: Paint, border: Boolean, forbidden: List<RectF> = emptyList(), draw: Boolean = true): Boolean {
         val w = fill.measureText(s)
         val fm = fill.fontMetrics
         val baseline = cyc - (fm.ascent + fm.descent) / 2f
         val rotate = s.length == 1 && s[0] in ROTATE_CHARS
         if (rotate) { canvas.save(); canvas.rotate(90f, cx, cyc) }
-        if (border) drawTextInsidePage(canvas, s, cx - w / 2f, baseline, stroke, forbidden = forbidden)
-        drawTextInsidePage(canvas, s, cx - w / 2f, baseline, fill, forbidden = forbidden)
-        if (rotate) canvas.restore()
+        try {
+            if (!draw) return (!border || textFitsInsidePage(canvas, s, cx - w / 2f, baseline, stroke, forbidden = forbidden)) &&
+                textFitsInsidePage(canvas, s, cx - w / 2f, baseline, fill, forbidden = forbidden)
+            if (border) drawTextInsidePage(canvas, s, cx - w / 2f, baseline, stroke, forbidden = forbidden)
+            drawTextInsidePage(canvas, s, cx - w / 2f, baseline, fill, forbidden = forbidden)
+            return true
+        } finally {
+            if (rotate) canvas.restore()
+        }
     }
 
     private const val STROKE_RATIO = 0.10f  // 描邊寬＝字級×此比例（隨字級縮放）
