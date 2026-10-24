@@ -179,7 +179,10 @@ object Renderer {
         val bounds = transformedInkBounds(canvas, text, x, baseline, paint)
         if (bounds != null) {
             check(bounds.left >= 0f && bounds.top >= 0f && bounds.right <= canvas.width && bounds.bottom <= canvas.height) {
-                "Translation glyphs or outline extend beyond the page"
+                "Translation glyphs or outline extend beyond the page; " +
+                    "fontSize=${paint.textSize}; paint=${paint.style}; " +
+                    "ink=[${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}]; " +
+                    "page=[${canvas.width},${canvas.height}]"
             }
             check(allowed == null || allowed.contains(bounds)) {
                 "Translation glyphs or outline extend beyond the verified clear background"
@@ -207,10 +210,22 @@ object Renderer {
             (allowed == null || allowed.contains(bounds)) && forbidden.none { RectF.intersects(it, bounds) }
     }
 
-    private fun fitInkAtOrBelow(preferred: Int, minimum: Int, fits: (Int) -> Boolean): Int =
-        // Keep the existing final guard and its precise failure if even the readable minimum
-        // cannot fit. A smaller candidate must satisfy both layout and actual ink constraints.
-        (preferred downTo minimum).firstOrNull(fits) ?: preferred
+    private fun fitInkAtOrBelow(preferred: Int, minimum: Int, fits: (Int) -> Boolean): Int? =
+        (preferred downTo minimum).firstOrNull(fits)
+
+    /** Maximum width of a centered horizontal line after the current canvas transformation. */
+    private fun centeredPageWidth(canvas: Canvas, cx: Float, cy: Float): Float {
+        @Suppress("DEPRECATION")
+        val transform = canvas.matrix
+        val center = floatArrayOf(cx, cy)
+        val axis = floatArrayOf(1f, 0f)
+        transform.mapPoints(center)
+        transform.mapVectors(axis)
+        if (center[0] < 0f || center[0] > canvas.width || center[1] < 0f || center[1] > canvas.height) return 0f
+        val halfX = if (abs(axis[0]) > 0.000001f) minOf(center[0], canvas.width - center[0]) / abs(axis[0]) else Float.POSITIVE_INFINITY
+        val halfY = if (abs(axis[1]) > 0.000001f) minOf(center[1], canvas.height - center[1]) / abs(axis[1]) else Float.POSITIVE_INFINITY
+        return 2f * minOf(halfX, halfY)
+    }
 
     /** 文字色 (fill, outline)：auto＝取去字後背景亮度（暗底白字、亮底黑字，對齊 parity auto_colors）；mono＝黑字白邊。 */
     private fun textColors(page: Bitmap, r: TextRegion, cfg: RenderConfig): Pair<Int, Int> {
@@ -287,7 +302,7 @@ object Renderer {
         val size = fitInkAtOrBelow(preferred, cfg.fontSizeMin) { candidate ->
             configureSize(candidate)
             fitsLayout(candidate) && visitCells(candidate, draw = false)
-        }
+        } ?: preferred
         configureSize(size)
         visitCells(size, draw = true)
     }
@@ -362,6 +377,8 @@ object Renderer {
     private fun drawHorizontal(canvas: Canvas, x0: Float, y0: Float, x1: Float, y1: Float, text: String, fill: Paint, stroke: Paint, cfg: RenderConfig, onArt: Boolean = false, allowed: RectF? = null, forbidden: List<RectF> = emptyList()) {
         val bw = (x1 - x0) * cfg.expandW
         val rowRoom = (y1 - y0) * cfg.expandH
+        var wrapRoom = bw
+        var pageWrap = false
         fun configureSize(size: Int) {
             fill.textSize = size.toFloat()
             stroke.textSize = size.toFloat()
@@ -370,7 +387,7 @@ object Renderer {
         fun wrapWidth(size: Int): Float {
             // A measured advance excludes outlines. Reserve their diameter for verified bands;
             // actual overhangs/joins are additionally checked with the same geometry as drawing.
-            val room = bw - if (allowed != null && cfg.fontBorder) stroke.strokeWidth else 0f
+            val room = wrapRoom - if ((allowed != null || pageWrap) && cfg.fontBorder) stroke.strokeWidth else 0f
             return horizontalWrapWidth(room, size, cfg.rowTrim)
         }
         fun fitsInk(lines: List<String>, includePage: Boolean): Boolean {
@@ -398,12 +415,30 @@ object Renderer {
         }
         fun fitsLayout(s: Int, includePage: Boolean): Boolean {
             configureSize(s)
-            val ls = wrapTranslation(text, wrapWidth(s), fill::measureText)
+            val width = wrapWidth(s)
+            if (pageWrap && (!width.isFinite() || width <= 0f)) return false
+            val ls = wrapTranslation(text, width, fill::measureText)
             val maxW = ls.maxOfOrNull { fill.measureText(it) } ?: 0f
-            return ls.size * horizontalLineHeight(fill) <= rowRoom && maxW <= bw && fitsInk(ls, includePage)
+            return ls.size * horizontalLineHeight(fill) <= rowRoom && maxW <= wrapRoom && fitsInk(ls, includePage)
         }
         val preferred = fittingFontSize(cfg.fontSizeMin, min(rowRoom.toInt(), cfg.fontSizeMax), cfg.fontScale) { fitsLayout(it, includePage = false) }
-        val size = fitInkAtOrBelow(preferred, cfg.fontSizeMin) { fitsLayout(it, includePage = true) }
+        var fitted = fitInkAtOrBelow(preferred, cfg.fontSizeMin) { fitsLayout(it, includePage = true) }
+        if (fitted == null && cfg.fontSizeMin < cfg.fontSizeMax) {
+            val pageRoom = centeredPageWidth(canvas, (x0 + x1) / 2f, (y0 + y1) / 2f)
+            if (pageRoom > 0f && pageRoom < bw) {
+                // Try one bounded rewrap at the same center and rotation, keeping every glyph
+                // and the configured minimum. The actual transformed ink still decides safety.
+                wrapRoom = pageRoom
+                pageWrap = true
+                fitted = fitInkAtOrBelow(preferred, cfg.fontSizeMin) { fitsLayout(it, includePage = true) }
+                if (fitted == null) {
+                    wrapRoom = bw
+                    pageWrap = false
+                }
+            }
+        }
+        // Preserve the existing final guard and precise error if neither layout can fit.
+        val size = fitted ?: preferred
         configureSize(size)
         val lines = wrapTranslation(text, wrapWidth(size), fill::measureText)
         val lh = horizontalLineHeight(fill)
