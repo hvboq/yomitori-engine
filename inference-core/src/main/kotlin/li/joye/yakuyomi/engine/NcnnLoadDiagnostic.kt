@@ -92,6 +92,7 @@ data class NcnnReleaseReport(
  * inside [withHandle]; it must not escape that block. The ordinary ncnn forward lock does not
  * protect handle lifetime. Reentrant borrowing/closing is rejected, while another thread waits
  * for the current loan to finish. Existing production owners and release paths are unchanged.
+ * Use [detachHandle] for a permanent ownership transfer instead of storing a borrowed handle.
  */
 @NcnnLoadDiagnosticApi
 class NcnnDiagnosticNet internal constructor(
@@ -115,6 +116,26 @@ class NcnnDiagnosticNet internal constructor(
         } finally {
             borrowed = false
         }
+    }
+
+    /**
+     * Permanently transfers the open Net to the caller without releasing it or allocating a report.
+     * This primitive-long return is an ownership transfer, not a loan: this owner becomes closed,
+     * later close calls do nothing, and a second transfer or later loan is rejected. A reentrant
+     * transfer during [withHandle] is rejected; another thread waits until that loan has ended.
+     *
+     * The caller must synchronously adopt the handle into an empty model wrapper. Until adoption
+     * succeeds, it must release the handle through ordinary native release if adoption fails.
+     * After adoption, only the new wrapper may release it, after all of its work has completed.
+     * Never retain a second owning alias or pass a borrowed handle to this adoption path.
+     */
+    @Synchronized
+    fun detachHandle(): Long {
+        check(nativeHandle != 0L) { "Diagnostic Net is not open" }
+        check(!borrowed) { "Cannot detach a borrowed diagnostic handle" }
+        val handle = nativeHandle
+        nativeHandle = 0L
+        return handle
     }
 
     /**

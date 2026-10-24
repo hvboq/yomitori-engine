@@ -33,7 +33,15 @@ class Inpainter(
         check(modelPath.endsWith(".param")) { "去字需 NCNN `.param` 模型（AOT-GAN）：$modelPath" }
         check(NcnnBackend.available) { "NCNN 原生庫未載入，無法去字" }
         val bin = modelPath.removeSuffix(".param") + ".bin"
-        ncnnHandle = NcnnBackend.createNet(modelPath, bin)
+        // One AOT thread avoids the repeat instability observed with parallel FP16 inference.
+        // This workaround does not establish the underlying native cause.
+        ncnnHandle = NcnnBackend.createNetEx(
+            modelPath,
+            bin,
+            numThreads = AOT_NCNN_THREADS,
+            fp16Storage = true,
+            fp16Arith = true,
+        )
         check(ncnnHandle != 0L) { "NCNN AOT 模型載入失敗：$modelPath" }
     }
 
@@ -442,6 +450,7 @@ class Inpainter(
     }
 
     companion object {
+        private const val AOT_NCNN_THREADS = 1
         private const val BITMAP_CHUNK_ROWS = 64
         private const val TAG = "Inpainter"
     }

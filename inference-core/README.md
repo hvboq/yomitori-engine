@@ -101,6 +101,14 @@ preserves the linkage error; if both entries are unavailable, cleanup cannot be
 guaranteed. These entry points do not replace matching Kotlin/native packaging or
 caller lifetime discipline.
 
+`detachHandle()` explicitly transfers exclusive ownership out of the diagnostic
+owner without releasing the Net. The old owner becomes closed and cannot lend or
+transfer it again; detaching during a loan is rejected. The caller must immediately
+adopt the handle into an empty model wrapper, releasing it through ordinary native
+release if adoption fails. After adoption, only that wrapper releases it after all
+of its work has finished. This transfer is separate from `withHandle`: never store
+a borrowed handle in a model field or let two objects believe they own the Net.
+
 Read options from the actual live Net: a `true` precision argument preserves NCNN's
 default rather than forcing it on, and the A53/A55 optimization flag can depend on
 the CPU running the constructor. Global options alone do not identify every

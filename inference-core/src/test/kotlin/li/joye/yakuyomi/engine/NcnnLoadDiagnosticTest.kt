@@ -10,6 +10,7 @@ import org.junit.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -187,6 +188,135 @@ class NcnnLoadDiagnosticTest {
         owner.close()
         assertEquals(1, releaser.reportedReleases)
         assertEquals(0, releaser.releases)
+    }
+
+    @Test
+    fun detachingTransfersTheTaggedHandleOnceAndLeavesReleaseToTheNewOwner() {
+        val releaser = RecordingReleaser()
+        val owner = owner(releaser)
+        val transferred = owner.detachHandle()
+        assertEquals(HANDLE, transferred)
+        assertFalse(owner.isOpen)
+        assertEquals(0, releaser.releases)
+        assertEquals(0, releaser.reportedReleases)
+        illegalState { owner.detachHandle() }
+        illegalState { owner.withHandle { fail("Transferred handle was loaned") } }
+        owner.close()
+        assertNull(owner.closeWithReport())
+        assertEquals(0, releaser.releases)
+        assertEquals(0, releaser.reportedReleases)
+
+        // A consuming wrapper now owns the original tagged value; the old owner cannot free it.
+        val adopted = NcnnDiagnosticNet(transferred, owner.loadReport, releaser)
+        assertEquals(HANDLE, adopted.withHandle { it })
+        adopted.close()
+        adopted.close()
+        owner.close()
+        assertEquals(1, releaser.releases)
+        assertEquals(0, releaser.reportedReleases)
+    }
+
+    @Test
+    fun closedAndFailedOwnersCannotTransferAHandle() {
+        for (reported in listOf(false, true)) {
+            val releaser = RecordingReleaser()
+            val owner = owner(releaser)
+            if (reported) owner.closeWithReport() else owner.close()
+            illegalState { owner.detachHandle() }
+            assertFalse(owner.isOpen)
+            assertEquals(if (reported) 0 else 1, releaser.releases)
+            assertEquals(if (reported) 1 else 0, releaser.reportedReleases)
+        }
+        val releaser = RecordingReleaser()
+        val report = NcnnLoadDiagnosticCodec.decodeLoad(load(loaded = false), hasHandle = false)
+        val failed = NcnnDiagnosticNet(0, report, releaser)
+        illegalState { failed.detachHandle() }
+        failed.close()
+        assertEquals(0, releaser.releases)
+        assertEquals(0, releaser.reportedReleases)
+    }
+
+    @Test
+    fun reentrantDetachCannotRemoveAHandleFromItsActiveLoan() {
+        val releaser = RecordingReleaser()
+        val owner = owner(releaser)
+        try {
+            owner.withHandle { handle ->
+                illegalState { owner.detachHandle() }
+                assertEquals(HANDLE, handle)
+                assertTrue(owner.isOpen)
+                assertEquals(0, releaser.releases)
+                assertEquals(0, releaser.reportedReleases)
+            }
+            assertEquals(HANDLE, owner.withHandle { it })
+        } finally {
+            owner.close()
+        }
+        assertEquals(1, releaser.releases)
+        assertEquals(0, releaser.reportedReleases)
+    }
+
+    @Test(timeout = 5_000)
+    fun detachFromAnotherThreadWaitsUntilTheSynchronousHandleLoanEnds() {
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val detachStarted = CountDownLatch(1)
+        val transferred = AtomicLong()
+        val released = AtomicInteger()
+        val failure = AtomicReference<Throwable?>()
+        val releaser = object : NcnnDiagnosticReleaser {
+            override fun release(handle: Long) {
+                assertEquals(HANDLE, handle)
+                released.incrementAndGet()
+            }
+            override fun releaseWithReport(handle: Long, output: LongArray) = fail("Unexpected report release")
+        }
+        val owner = owner(releaser)
+        val borrower = thread {
+            try {
+                owner.withHandle {
+                    entered.countDown()
+                    assertTrue(finish.await(2, TimeUnit.SECONDS))
+                    assertEquals(0, released.get())
+                    assertEquals(0L, transferred.get())
+                }
+            } catch (error: Throwable) {
+                failure.compareAndSet(null, error)
+            }
+        }
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        val recipient = thread {
+            try {
+                detachStarted.countDown()
+                transferred.set(owner.detachHandle())
+            } catch (error: Throwable) {
+                failure.compareAndSet(null, error)
+            }
+        }
+        var detached = 0L
+        try {
+            assertTrue(detachStarted.await(2, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+            while (recipient.isAlive && recipient.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.yield()
+            }
+            assertEquals(Thread.State.BLOCKED, recipient.state)
+            assertEquals(0L, transferred.get())
+            assertEquals(0, released.get())
+        } finally {
+            finish.countDown()
+            borrower.join(2_000)
+            recipient.join(2_000)
+            detached = transferred.getAndSet(0L)
+            if (detached != 0L) releaser.release(detached)
+            owner.close()
+        }
+        assertFalse(borrower.isAlive)
+        assertFalse(recipient.isAlive)
+        failure.get()?.let { throw it }
+        assertEquals(HANDLE, detached)
+        assertEquals(1, released.get())
+        assertFalse(owner.isOpen)
     }
 
     @Test
