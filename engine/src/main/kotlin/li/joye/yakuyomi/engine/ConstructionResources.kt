@@ -1,6 +1,6 @@
 package li.joye.yakuyomi.engine
 
-/** Owns partially constructed native components until their aggregate takes ownership. */
+/** Owns partially constructed components until their aggregate takes ownership. */
 internal class ConstructionResources : AutoCloseable {
     private val resources = mutableListOf<AutoCloseable>()
 

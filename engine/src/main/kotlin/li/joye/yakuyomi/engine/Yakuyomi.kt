@@ -38,7 +38,7 @@ object Yakuyomi {
      * @param apiKey   翻譯 LLM 的 API key；null＝不翻譯；空字串允許無認證的自訂伺服器。
      * @param config   引擎設定（全可調，預設見各 `*Config`）。
      * @param typeface 算繪字型；null＝系統預設 CJK。
-     * @return 可 `use { }` 的 [TranslationEngine]；其 [TranslationEngine.close] 會釋放三顆模型的 native session。
+     * @return 可 `use { }` 的 [TranslationEngine]；close releases model sessions and drains its owned LLM client.
      */
     fun create(
         models: ModelSet,
@@ -58,9 +58,12 @@ object Yakuyomi {
             EngineTrace.log("create.inpainter")
             val inpainter = resources.own(Inpainter(models.aotInpainterNcnn ?: error("需 NCNN AOT 去字模型（.param）"), config.inpainter))
             // null explicitly disables translation; an empty key supports unauthenticated local servers.
-            val translator = apiKey?.let { LlmTranslator(it, config.translator) }
+            val translator = apiKey?.let { resources.own(LlmTranslator(it, config.translator)) }
             EngineTrace.log("create.done")
-            Pipeline(detector, ocr, translator, inpainter, config, typeface).also { resources.transfer() }
+            Pipeline(detector, ocr, translator, inpainter, config, typeface).also { pipeline ->
+                pipeline.takeOwnershipOfTranslator(translator)
+                resources.transfer()
+            }
         }
     }
 

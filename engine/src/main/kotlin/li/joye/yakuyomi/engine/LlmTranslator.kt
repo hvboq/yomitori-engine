@@ -30,7 +30,7 @@ class LlmTranslator(
     private val apiKey: String,
     private val cfg: TranslatorConfig = TranslatorConfig(),
     private val postProcess: ((String) -> String)? = null,
-) : Translator {
+) : Translator, AutoCloseable {
 
     // An arbitrary postProcess lambda cannot be identified safely from its class or toString().
     override val translationContext: TranslationContext? =
@@ -43,6 +43,39 @@ class LlmTranslator(
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
+
+    // newBuilder observers may share these resources; unrelated injected transports are not owned.
+    private val ownedDispatcher = client.dispatcher
+    private val ownedConnectionPool = client.connectionPool
+    private val requestLifetime = OwnedCallLifetime(
+        transportIsIdle = {
+            // After the last logical lease no new call can enqueue. Check the queue first so an
+            // existing queued-to-running transition cannot look idle between the two snapshots.
+            ownedDispatcher.queuedCallsCount() == 0 && ownedDispatcher.runningCallsCount() == 0
+        },
+        releaseResources = ::releaseOwnedClient,
+    )
+    private val transportIdleCallback = Runnable { requestLifetime.transportBecameIdle() }
+
+    init {
+        ownedDispatcher.idleCallback = transportIdleCallback
+    }
+
+    /** Reject new calls, let existing page requests finish, then release this client's resources. */
+    override fun close() = requestLifetime.close()
+
+    private fun releaseOwnedClient() {
+        try {
+            ownedConnectionPool.evictAll()
+        } finally {
+            try {
+                // Graceful shutdown never interrupts a callback finishing on an OkHttp worker.
+                ownedDispatcher.executorService.shutdown()
+            } finally {
+                if (ownedDispatcher.idleCallback === transportIdleCallback) ownedDispatcher.idleCallback = null
+            }
+        }
+    }
 
     /**
      * 翻譯一頁的完整結果（含診斷 metadata）。**per-call** 回傳（非共享欄位）→ 跨頁併發時各頁拿自己的
@@ -76,10 +109,13 @@ class LlmTranslator(
     suspend fun translateDetailed(queries: List<String>): TranslateResult {
         if (queries.isEmpty()) return TranslateResult(emptyList())
         return try {
-            val messages = buildMessages(queries)
-            val (raw, usage) = withTranslationRequestFailure { request(messages) }
-            val translations = parseClassifiedTranslations(raw, queries.size, postProcess)
-            TranslateResult(translations, usage, null, raw.take(220))
+            val lease = checkNotNull(requestLifetime.begin()) { "Translation client is closed" }
+            lease.use {
+                val messages = buildMessages(queries)
+                val (raw, usage) = withTranslationRequestFailure { request(messages) }
+                val translations = parseClassifiedTranslations(raw, queries.size, postProcess)
+                TranslateResult(translations, usage, null, raw.take(220))
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {

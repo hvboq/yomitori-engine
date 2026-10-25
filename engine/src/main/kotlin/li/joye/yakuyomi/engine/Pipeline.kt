@@ -72,6 +72,8 @@ data class PageStats(
  * recognizes unread lines; final targets are rendered again from the caller's preserved original.
  * **生命週期**：[close] 會收掉傳入的 detector/ocr/inpainter 的原生 session ——
  * 走 [Yakuyomi.create] 時這三顆由工廠建、歸本 pipeline 所有，`use { }` 即可。
+ * Factory-created LLM resources are owned too; close drains already started page requests before
+ * releasing their pool and executor. Public component construction always borrows its translator.
  * 進階：若你注入「想重用、共享」的元件，請自己管生命週期、別呼叫本 [close]（否則會把共享元件一起關掉）。
  */
 class Pipeline(
@@ -82,6 +84,17 @@ class Pipeline(
     private val cfg: EngineConfig = EngineConfig(),
     private val typeface: Typeface? = null,
 ) : TranslationEngine {
+
+    private var ownedLlmTranslator: LlmTranslator? = null
+    private var translatorOwnershipTaken = false
+
+    /** Only Yakuyomi.create may adopt its freshly created translator, before publishing this object. */
+    internal fun takeOwnershipOfTranslator(created: LlmTranslator?) {
+        check(!translatorOwnershipTaken) { "Factory translator ownership was already established" }
+        check(translator === created) { "Only this Pipeline's factory translator can be adopted" }
+        ownedLlmTranslator = created
+        translatorOwnershipTaken = true
+    }
 
     override val translationContext: TranslationContext? = TranslationContext.forPipeline(
         translator?.translationContext,
@@ -270,11 +283,12 @@ class Pipeline(
         EngineTrace.log("warmup.done")
     }
 
-    /** 釋放 detector/ocr/inpainter 的原生 ONNX session（見類別說明的生命週期注意事項）。 */
+    /** Release model sessions and an explicitly factory-owned LLM; borrowed translators remain open. */
     override fun close() {
         runCatching { detector.close() }
         runCatching { ocr.close() }
         runCatching { inpainter.close() }
+        runCatching { ownedLlmTranslator?.close() }
     }
 
     companion object {

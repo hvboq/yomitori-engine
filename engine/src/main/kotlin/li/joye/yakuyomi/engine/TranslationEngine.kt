@@ -59,6 +59,9 @@ interface TranslationEngine : AutoCloseable {
      */
     fun warmUp()
 
-    /** 釋放底層模型的原生資源（detector/ocr/inpainter 的 ONNX session）。呼叫後此實例不可再用。 */
+    /**
+     * Release model resources; factory engines also drain and release their owned translation client.
+     * The instance cannot accept new work afterwards. Callers must first finish image/model operations.
+     */
     override fun close()
 }
