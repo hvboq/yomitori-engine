@@ -28,7 +28,10 @@ sealed interface PageResult {
     data class Skipped(val reason: String, val stats: PageStats, val analysis: PageAnalysis? = null) : PageResult
 
     /** 出錯（網路/429 重試後仍失敗/例外）：保留原圖、**不標記**、之後可重試。 */
-    data class Failed(val reason: String) : PageResult
+    data class Failed @JvmOverloads constructor(
+        val reason: String,
+        val failure: ProcessingFailure? = null,
+    ) : PageResult
 }
 
 /**
@@ -173,15 +176,23 @@ class Pipeline(
             val sources = textRegions.map { it.sourceText }
             val translations = if (sources.isEmpty()) emptyList() else when (translator) {
                 is LlmTranslator -> translator.translateDetailed(sources).let { result ->
-                    check(result.error == null) { result.error.orEmpty() }
+                    if (result.error != null) {
+                        Log.e(TAG, "$stage failed: ${result.error}")
+                        return@coroutineScope PageResult.Failed(
+                            "$stage: ${result.error}",
+                            result.failure ?: ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.UNKNOWN),
+                        )
+                    }
                     usage = result.usage
                     result.translations
                 }
                 null -> sources
                 else -> translator.translate(sources)
             }
-            check(translations.size == sources.size && translations.all { it.hasTranslationContent() }) {
-                "Incomplete translation: expected ${sources.size} usable results, received ${translations.size}"
+            withInvalidTranslationResponse {
+                check(translations.size == sources.size && translations.all { it.hasTranslationContent() }) {
+                    "Incomplete translation: expected ${sources.size} usable results, received ${translations.size}"
+                }
             }
             textRegions.forEachIndexed { i, region -> region.translatedText = translations[i] }
             currentCoroutineContext().ensureActive()
@@ -233,8 +244,9 @@ class Pipeline(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            Log.e(TAG, "$stage failed", error)
-            PageResult.Failed("$stage: ${error.message}")
+            val cause = translationFailureCause(error)
+            Log.e(TAG, "$stage failed", cause)
+            PageResult.Failed("$stage: ${cause.message}", pipelineFailure(stage, error))
         } finally {
             cleaned?.takeIf { it !== page }?.recycle()
             if (!transferred) {

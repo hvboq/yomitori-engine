@@ -48,13 +48,15 @@ class LlmTranslator(
      * 翻譯一頁的完整結果（含診斷 metadata）。**per-call** 回傳（非共享欄位）→ 跨頁併發時各頁拿自己的
      * usage/error/raw、互不覆蓋（見 [translateDetailed]）。
      */
-    data class TranslateResult(
+    data class TranslateResult @JvmOverloads constructor(
         val translations: List<String>,
         val usage: Usage? = null,
         /** Non-null for transport, completion, or exact-ID validation failure. */
         val error: String? = null,
         /** 原始回應前段（診斷用）。 */
         val raw: String? = null,
+        /** Safe request/protocol metadata for this call only. */
+        val failure: ProcessingFailure? = null,
     )
 
     // —— 以下三個單值欄位只供**單執行緒**呼叫端（如 sandbox 診斷）用。★跨頁併發下會被別頁覆蓋 → race，
@@ -74,18 +76,17 @@ class LlmTranslator(
     suspend fun translateDetailed(queries: List<String>): TranslateResult {
         if (queries.isEmpty()) return TranslateResult(emptyList())
         return try {
-            val (raw, usage) = request(buildMessages(queries))
-            val translations = TranslationResponseParser.parse(raw, queries.size).map { tr ->
-                (postProcess?.invoke(tr) ?: tr).also { require(it.hasTranslationContent()) { "Empty postprocessed translation" } }
-            }
+            val messages = buildMessages(queries)
+            val (raw, usage) = withTranslationRequestFailure { request(messages) }
+            val translations = parseClassifiedTranslations(raw, queries.size, postProcess)
             TranslateResult(translations, usage, null, raw.take(220))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
             // Provider error bodies and parser exceptions can reflect credentials or OCR text.
-            val error = safeHttpError(t)
+            val error = safeHttpError(translationFailureCause(t))
             Log.e(TAG, "Translation failed; source retained: $error")
-            TranslateResult(queries, null, error, null)
+            TranslateResult(queries, null, error, null, translationFailure(t))
         }
     }
 
@@ -173,18 +174,21 @@ class LlmTranslator(
             .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
             .post(body)
             .build()
-        val obj = JSONObject(client.executeBounded(req))
-        val usage = obj.optJSONObject("usage")?.let { u ->
-            Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0))
+        val response = client.executeBounded(req)
+        withInvalidTranslationResponse {
+            val obj = JSONObject(response)
+            val usage = obj.optJSONObject("usage")?.let { u ->
+                Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0))
+            }
+            val choice = obj.getJSONArray("choices").getJSONObject(0)
+            // Some compatible servers omit finish_reason; an explicit non-stop reason is never complete.
+            val finish = choice.optString("finish_reason", "")
+            require(finish.isEmpty() || finish == "stop") { "Incomplete completion: $finish" }
+            val message = choice.getJSONObject("message")
+            require(message.isNull("refusal") || message.optString("refusal").isBlank()) { "Translation refused" }
+            val content = message.getString("content")
+            content to usage
         }
-        val choice = obj.getJSONArray("choices").getJSONObject(0)
-        // Some compatible servers omit finish_reason; an explicit non-stop reason is never complete.
-        val finish = choice.optString("finish_reason", "")
-        require(finish.isEmpty() || finish == "stop") { "Incomplete completion: $finish" }
-        val message = choice.getJSONObject("message")
-        require(message.isNull("refusal") || message.optString("refusal").isBlank()) { "Translation refused" }
-        val content = message.getString("content")
-        content to usage
     }
 
     companion object {

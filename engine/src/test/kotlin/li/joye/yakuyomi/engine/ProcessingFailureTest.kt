@@ -1,0 +1,280 @@
+package li.joye.yakuyomi.engine
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.lang.reflect.Modifier
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLHandshakeException
+
+class ProcessingFailureTest {
+    @Test fun requestHttpStatusClassificationUsesOnlyTheStructuredStatus() {
+        val statuses = mapOf(
+            301 to FailureKind.HTTP_REQUEST,
+            400 to FailureKind.HTTP_REQUEST,
+            401 to FailureKind.AUTH,
+            403 to FailureKind.AUTH,
+            404 to FailureKind.HTTP_REQUEST,
+            408 to FailureKind.HTTP_REQUEST,
+            429 to FailureKind.RATE_LIMIT,
+            500 to FailureKind.HTTP_SERVER,
+            502 to FailureKind.HTTP_SERVER,
+            503 to FailureKind.HTTP_SERVER,
+            504 to FailureKind.HTTP_SERVER,
+            599 to FailureKind.HTTP_SERVER,
+        )
+        for ((status, kind) in statuses) {
+            val original = HttpStatusFailure(status, false)
+            val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+                withTranslationRequestFailure { throw original }
+            }
+            assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, kind), translationFailure(classified))
+            assertSame(original, translationFailureCause(classified))
+            assertEquals("HTTP $status", classified.message)
+        }
+    }
+
+    @Test fun requestTransportClassificationDoesNotCopySensitiveMessages() {
+        val failures = listOf(
+            UnknownHostException(SECRET) to FailureKind.DNS,
+            ConnectException(SECRET) to FailureKind.CONNECTION,
+            NoRouteToHostException(SECRET) to FailureKind.CONNECTION,
+            SocketException(SECRET) to FailureKind.CONNECTION,
+            IOException(SECRET) to FailureKind.CONNECTION,
+            SocketTimeoutException(SECRET) to FailureKind.TIMEOUT,
+            InterruptedIOException(SECRET) to FailureKind.TIMEOUT,
+            SSLHandshakeException(SECRET) to FailureKind.TLS,
+            ResponseTooLarge() to FailureKind.INVALID_RESPONSE,
+        )
+        for ((original, kind) in failures) {
+            val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+                withTranslationRequestFailure { throw original }
+            }
+            assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, kind), classified.failure)
+            assertSame(original, classified.cause)
+            assertFalse(classified.message.orEmpty().contains(SECRET))
+            assertFalse(classified.failure.toString().contains(SECRET))
+        }
+    }
+
+    @Test fun unrelatedExceptionsAndMessagesDoNotPretendToBeTransportFailures() {
+        for (error in listOf(
+            IllegalArgumentException("HTTP 401 UnknownHostException $SECRET"),
+            IllegalStateException(UnknownHostException(SECRET)),
+        )) {
+            val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+                withTranslationRequestFailure { throw error }
+            }
+            assertEquals(FailureKind.UNKNOWN, classified.failure.kind)
+        }
+        assertEquals(FailureKind.UNKNOWN, translationFailure(UnknownHostException(SECRET)).kind)
+    }
+
+    @Test fun requestAndProtocolBoundariesPreserveCancellationAndFatalIdentity() {
+        for (original in listOf(CancellationException(SECRET), LinkageError(SECRET), AssertionError(SECRET))) {
+            val requestError = assertThrows(Throwable::class.java) {
+                withTranslationRequestFailure { throw original }
+            }
+            val protocolError = assertThrows(Throwable::class.java) {
+                withInvalidTranslationResponse { throw original }
+            }
+            assertSame(original, requestError)
+            assertSame(original, protocolError)
+        }
+    }
+
+    @Test fun protocolAttributionSurvivesTheOuterRequestBoundary() {
+        val original = IllegalArgumentException(SECRET)
+        val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+            withTranslationRequestFailure {
+                withInvalidTranslationResponse { throw original }
+            }
+        }
+        assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.INVALID_RESPONSE), classified.failure)
+        assertSame(original, translationFailureCause(classified))
+        assertFalse(classified.message.orEmpty().contains(SECRET))
+    }
+
+    @Test fun missingDuplicateBlankAndTruncatedIdsRejectTheEntireResponse() {
+        for (raw in listOf(
+            "",
+            "<|1|>first",
+            "<|1|>first\n<|1|>second",
+            "<|1|>first\n<|2|>\u200B\uFEFF",
+            "<|1|>first\n<|2>second",
+            "<think>unfinished <|1|>first\n<|2|>second",
+        )) {
+            val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+                parseClassifiedTranslations(raw, 2, null)
+            }
+            assertEquals(FailureKind.INVALID_RESPONSE, classified.failure.kind)
+            assertEquals(ProcessingStage.TRANSLATE, classified.failure.stage)
+            assertTrue(translationFailureCause(classified) is IllegalArgumentException)
+        }
+    }
+
+    @Test fun postProcessNetworkExceptionsCannotAcquireRequestAttribution() {
+        for (original in listOf(
+            UnknownHostException(SECRET),
+            SocketTimeoutException(SECRET),
+            SSLHandshakeException(SECRET),
+            IOException(SECRET),
+        )) {
+            var callbacks = 0
+            val actual = assertThrows(Exception::class.java) {
+                parseClassifiedTranslations("<|1|>one\n<|2|>two", 2) {
+                    callbacks++
+                    throw original
+                }
+            }
+            assertSame(original, actual)
+            assertEquals(1, callbacks)
+            assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.UNKNOWN), translationFailure(actual))
+        }
+    }
+
+    @Test fun postprocessedFormattingOnlyTextIsAResponseValidationFailure() {
+        for (target in listOf("", " \t", "\u200B\uFEFF\u200D")) {
+            val error = assertThrows(ClassifiedTranslationFailure::class.java) {
+                parseClassifiedTranslations("<|1|>one\n<|2|>two", 2) { target }
+            }
+            assertEquals(FailureKind.INVALID_RESPONSE, error.failure.kind)
+        }
+    }
+
+    @Test fun successfulPostprocessingPreservesIdOrderingAndVisibleJoiners() {
+        val callbacks = mutableListOf<String>()
+        val actual = parseClassifiedTranslations("<|2|>한\u200B글\n<|1|>first", 2) {
+            callbacks += it
+            "$it!"
+        }
+        assertEquals(listOf("first", "한\u200B글"), callbacks)
+        assertEquals(listOf("first!", "한\u200B글!"), actual)
+    }
+
+    @Test fun concurrentCallMetadataDoesNotReplaceAnotherCallOrSuccess() {
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val results = (0 until 30).map { index ->
+                pool.submit(Callable {
+                    val source = listOf("neutral source $index")
+                    try {
+                        withTranslationRequestFailure {
+                            when (index % 3) {
+                                0 -> throw UnknownHostException(SECRET)
+                                1 -> throw HttpStatusFailure(429, false)
+                                else -> "translated"
+                            }
+                        }
+                        LlmTranslator.TranslateResult(source)
+                    } catch (error: ClassifiedTranslationFailure) {
+                        LlmTranslator.TranslateResult(
+                            source,
+                            error = safeHttpError(translationFailureCause(error)),
+                            failure = translationFailure(error),
+                        )
+                    }
+                })
+            }.map { it.get(5, TimeUnit.SECONDS) }
+            results.forEachIndexed { index, result ->
+                assertEquals(listOf("neutral source $index"), result.translations)
+                assertEquals(
+                    when (index % 3) {
+                        0 -> FailureKind.DNS
+                        1 -> FailureKind.RATE_LIMIT
+                        else -> null
+                    },
+                    result.failure?.kind,
+                )
+                assertEquals(index % 3 == 2, result.error == null)
+                assertNull(result.raw)
+            }
+        } finally {
+            pool.shutdownNow()
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun oldJvmConstructorsAndKotlinDefaultsRemainAvailable() {
+        val failed = PageResult.Failed::class.java.getConstructor(String::class.java)
+            .newInstance("legacy reason")
+        assertEquals("legacy reason", failed.reason)
+        assertNull(failed.failure)
+        val result = LlmTranslator.TranslateResult::class.java.getConstructor(
+            List::class.java, Usage::class.java, String::class.java, String::class.java,
+        ).newInstance(listOf("legacy source"), null, "legacy error", null)
+        assertEquals("legacy error", result.error)
+        assertNull(result.failure)
+        assertNull(LlmTranslator.TranslateResult(emptyList()).failure)
+        assertNull(PageResult.Failed("reason").failure)
+    }
+
+    @Test fun safeMetadataContainsOnlyTheTwoEnums() {
+        val fields = ProcessingFailure::class.java.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+        assertEquals(setOf("stage", "kind"), fields.map { it.name }.toSet())
+        assertTrue(fields.all { it.type.isEnum })
+        assertEquals(
+            "ProcessingFailure(stage=TRANSLATE, kind=DNS)",
+            ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.DNS).toString(),
+        )
+    }
+
+    @Test fun pipelineStagesDoNotInferNetworkCausesFromExceptionMessages() {
+        val stages = mapOf(
+            "detect" to ProcessingStage.DETECT,
+            "ocr" to ProcessingStage.OCR,
+            "translate" to ProcessingStage.TRANSLATE,
+            "inpaint" to ProcessingStage.INPAINT,
+            "render" to ProcessingStage.RENDER,
+            "resume" to ProcessingStage.UNKNOWN,
+        )
+        for ((stage, expected) in stages) {
+            assertEquals(
+                ProcessingFailure(expected, FailureKind.UNKNOWN),
+                pipelineFailure(stage, UnknownHostException("HTTP 401 $SECRET")),
+            )
+        }
+        val invalid = assertThrows(ClassifiedTranslationFailure::class.java) {
+            parseClassifiedTranslations("<|1|>incomplete", 2, null)
+        }
+        assertEquals(FailureKind.INVALID_RESPONSE, pipelineFailure("translate", invalid).kind)
+        assertEquals(ProcessingStage.OCR, pipelineFailure("ocr", invalid).stage)
+        assertEquals(FailureKind.UNKNOWN, pipelineFailure("ocr", invalid).kind)
+    }
+
+    @Test fun requestClassificationDoesNotInterceptTheExistingGatewayRetry() {
+        var attempts = 0
+        val error = assertThrows(ClassifiedTranslationFailure::class.java) {
+            runBlocking {
+                withTranslationRequestFailure {
+                    retryTransientTranslationRequest {
+                        attempts++
+                        throw HttpStatusFailure(503, false)
+                    }
+                }
+            }
+        }
+        assertEquals(2, attempts)
+        assertEquals(FailureKind.HTTP_SERVER, error.failure.kind)
+        assertEquals("HTTP 503", safeHttpError(translationFailureCause(error)))
+    }
+
+    private companion object {
+        const val SECRET = "synthetic-only-private-value"
+    }
+}
