@@ -225,6 +225,29 @@ class TranslationContextTest {
         assertEquals(contextFor(engine), TranslationContext.forPipeline(translator, ocr, null))
     }
 
+    @Test fun whiteEnclosureGroupingInvalidatesSavedRawAlphaGroupingTargets() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        val ocrContexts = listOf(
+            TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.LEGACY_16),
+            TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.GUARDED_32),
+            // A custom OCR contract can stay stable when only Pipeline's enclosure input changes.
+            TranslationContext("1".repeat(64)),
+        )
+        for (ocr in ocrContexts) {
+            for (filter in listOf(null, "", "123")) {
+                // Freeze the earlier contract which normalized detection/OCR but read raw alpha
+                // for balloon enclosure. Its already successful fragments cannot be reused.
+                val rawAlphaGrouping = historicalContext(listOf(
+                    "pipeline-target-selection-v1", AnalysisRgb.POLICY_ID,
+                    "vertical-balloon-grouping-original-enclosure-v1",
+                    translator.semanticFingerprint, ocr.semanticFingerprint,
+                    "text-filter-v1", if (filter == null) "absent" else "present", filter.orEmpty(),
+                ))
+                assertNotEquals(rawAlphaGrouping, TranslationContext.forPipeline(translator, ocr, filter))
+            }
+        }
+    }
+
     @Test fun everyLegacyHorizontalContextIncludesTheWhiteAnalysisPolicy() {
         val contexts = (0..50).map { value ->
             val implicit = TranslationContext.forOcrPolicy(value)

@@ -62,9 +62,9 @@ data class TranslationContext(val semanticFingerprint: String) {
                 listOf(
                     "pipeline-target-selection-v1",
                     AnalysisRgb.POLICY_ID,
-                    // Fresh original-pixel enclosure can join columns into one complete source.
+                    // Fresh original-source white analysis can join columns into one complete source.
                     // Old pending IDs/targets must restart from the preserved original in the app.
-                    "vertical-balloon-grouping-original-enclosure-v1",
+                    "vertical-balloon-grouping-white-analysis-enclosure-v2",
                     translator.semanticFingerprint,
                     intentionalFilter.semanticFingerprint,
                     // TextFilter's blank/numeric/source-equality rules are covered by this version.

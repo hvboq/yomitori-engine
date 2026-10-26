@@ -161,7 +161,11 @@ class Pipeline(
                     val groupingContext = currentCoroutineContext()
                     regions = refineVerticalBalloonGroups(
                         Grouping.group(detection.lines), page.width, page.height,
-                        readArgbRow = { x, y, row -> page.getPixels(row, 0, row.size, x, y, row.size, 1) },
+                        // Enclosure uses the same original-source white view as detection and OCR.
+                        // Raw hidden RGB would otherwise split columns inside a transparent balloon.
+                        readArgbRow = { x, y, row ->
+                            input.bitmap.getPixels(row, 0, row.size, x, y, row.size, 1)
+                        },
                         checkActive = { groupingContext.ensureActive() },
                     )
                     previousStates = null

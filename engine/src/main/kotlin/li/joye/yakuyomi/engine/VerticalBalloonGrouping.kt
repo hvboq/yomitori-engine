@@ -8,7 +8,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-/** Bounded original-pixel inspection; limits are shared across the whole page refinement. */
+/** Bounded original-source analysis; limits are shared across the whole page refinement. */
 internal data class VerticalGroupingBudget(
     val maxRoiPixels: Long = 2_000_000L,
     val maxReadPixels: Long = 8_000_000L,
@@ -17,8 +17,9 @@ internal data class VerticalGroupingBudget(
 )
 
 /**
- * Fresh-analysis refinement only. The original image, rather than the detector mask or a cleaned
- * image, must back [readArgbRow]. Each call fills one bounded row and never retains its buffer.
+ * Fresh-analysis refinement only. The original source's opaque white analysis view, rather than
+ * raw transparent RGB, the detector mask or a cleaned image, must back [readArgbRow]. Each call
+ * fills one bounded row and never retains its buffer.
  * Returning the original list also preserves its region identity on uncertain or exhausted input.
  */
 internal fun refineVerticalBalloonGroups(
