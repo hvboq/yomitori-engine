@@ -2,6 +2,7 @@ package li.joye.yakuyomi.engine
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -21,7 +22,8 @@ internal object ImageOps {
      *   pad 到 256 倍數 → 輸入維度永遠是 256 倍數（768/1024/1280）、永不落 crash 帶。這也正是 m-i-t 這樣設計的原因。
      *   long 邊縮到 [size]、按比例縮 short 邊，兩邊各 pad 右/下到 256 倍數（origin 左上）；ratio=size/max(H,W)，座標反算 ÷ratio。
      */
-    fun detectorChwDbnet(page: Bitmap, size: Int, sharpen: Boolean): DetectorInputArray {
+    fun detectorChwDbnet(input: AnalysisRgb, size: Int, sharpen: Boolean): DetectorInputArray {
+        val page = input.bitmap
         val mult = 256
         val ratio = size.toFloat() / max(page.width, page.height)   // target_ratio（long 邊縮到 size）
         val tw = (page.width * ratio).roundToInt().coerceAtLeast(1)
@@ -33,7 +35,8 @@ internal object ImageOps {
         var canvas: Bitmap? = null
         return try {
         canvas = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888) // pad 區＝黑(RGB0)
-        Canvas(canvas).drawBitmap(scaled, 0f, 0f, null)
+        // Model geometry is in pixels; a density-aware float draw would rescale it again.
+        Canvas(canvas).drawBitmap(scaled, null, Rect(0, 0, tw, th), null)
 
         val area = inW * inH
         val pixels = IntArray(area)

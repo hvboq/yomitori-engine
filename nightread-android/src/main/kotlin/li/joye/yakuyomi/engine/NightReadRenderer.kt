@@ -28,10 +28,14 @@ class UnionCharSegmenter(private val parts: List<CharSegmenter>) : CharSegmenter
         require(parts.isNotEmpty()) { "UnionCharSegmenter 至少要一顆分割器" }
     }
 
-    override fun segment(page: Bitmap): BooleanArray {
-        val acc = parts[0].segment(page)
+    override fun segment(page: Bitmap): BooleanArray =
+        AnalysisRgb.acquire(page).use { segmentAnalysis(it) }
+
+    /** One caller-owned view for every native part; unknown custom parts receive its Bitmap. */
+    internal fun segmentAnalysis(input: AnalysisRgb): BooleanArray {
+        val acc = parts[0].segmentAnalysis(input)
         for (k in 1 until parts.size) {
-            val m = parts[k].segment(page)
+            val m = parts[k].segmentAnalysis(input)
             check(m.size == acc.size) { "分割器輸出尺寸不一致：${m.size} vs ${acc.size}" }
             for (i in acc.indices) if (m[i]) acc[i] = true
         }
@@ -62,7 +66,7 @@ class NightReadStats {
      * **不含** sink 裡的時間（編碼由呼叫端自己量）。
      */
     var renderMs = 0L
-    /** 頁超過 [NightReadRenderer.MAX_PIXELS] 時縮到的尺寸 (w, h)；沒縮＝null。縮圖本身的時間不計入三段。 */
+    /** 頁超過 [NightReadRenderer.MAX_PIXELS] 時縮到的尺寸 (w, h)；沒縮＝null。縮圖與 source RGB 正規化不計入三段。 */
     var scaledTo: Pair<Int, Int>? = null
     /**
      * [NightRead.render] 各段耗時（ms，依完成順序），只列 ≥ [STAGE_MIN_MS] 的段，例如 `separators=812 gutterBand=240`。
@@ -87,6 +91,10 @@ class NightReadStats {
  * 夜讀（頁面本身變暗的分區重繪）膠水：把引擎的偵測／人物分割輸出接成 nightread 函式庫要的 [NightReadInput]，
  * 回一張新的暗色頁 Bitmap。演算法全在 `li.joye.yakuyomi.nightread`（純 Kotlin、不碰 android.graphics），這裡只做
  * Bitmap ↔ 陣列、分群、縮圖與計時。從 sandbox 的 nightReadOnce 搬進引擎，好讓 fork 經 includeBuild 直接用。
+ *
+ * Source Bitmap 的實際透明度先覆白，再縮圖或轉 RGB（[INPUT_RGB_POLICY_ID]）；原始 ARGB、alpha metadata 與遮罩不變。
+ * 全不透明輸入借用；只有實際透明輸入暫配原尺寸 ARGB8888（額外 4 B/source px，須加在下面工作圖預算外）。
+ * 若另建縮圖，縮完即釋放自有原尺寸 RGB view；沒縮時 view 活到重繪結束。正規化耗時不含在三段 stats 裡。
  *
  * **輸入契約**（nightread README「格式要求」四條 + 文字區；踩了不會報錯、輸出默默變糟）：
  *  1. 灰階＝BT.601 `(R*299 + G*587 + B*114 + 500) / 1000`——管線所有門檻（白 235、墨 128…）都在這個空間量的。
@@ -115,6 +123,9 @@ class NightReadStats {
  * 「直接在呼叫執行緒跑」的 Executor）。重繪執行緒等分支時被中斷照樣做完（與依序版一樣不理會中斷，旗標回傳前補回去）。
  */
 object NightReadRenderer {
+
+    /** Persist this with derived night pages; numeric nightread rules alone do not cover RGB input. */
+    const val INPUT_RGB_POLICY_ID = AnalysisRgb.POLICY_ID
 
     /** 頁面像素上限；超過就等比縮到 ≤ 此值（3.5 MPx ≈ 1500×2300，一般單頁掃圖不會碰到）。 */
     const val MAX_PIXELS = 3_500_000
@@ -171,10 +182,11 @@ object NightReadRenderer {
         inpaintMask: Bitmap? = null,
         parallel: Executor? = null,
     ): Bitmap = checkNotNull(
-        render(
-            page, detect = detector::detect, segment = charSeg::segment, params = params, stats = stats,
-            extraLines = extraLines, inpaintMask = inpaintMask, parallel = parallel,
-        ),
+        withInference(
+            page, detector::detectAnalysis, charSeg::segmentAnalysis, stats, extraLines, inpaintMask, { true },
+        ) { work, detection, chars ->
+            renderAnalysis(work, detection, chars, params, stats, inpaintMask, parallel)
+        },
     )
 
     /**
@@ -197,8 +209,10 @@ object NightReadRenderer {
         inpaintMask: Bitmap? = null,
         beforeRender: () -> Boolean = { true },
         parallel: Executor? = null,
-    ): Bitmap? = withInference(page, detect, segment, stats, extraLines, inpaintMask, beforeRender) { work, detection, chars ->
-        render(work, detection, chars, params, stats, inpaintMask, parallel)
+    ): Bitmap? = withInference(
+        page, { detect(it.bitmap) }, { segment(it.bitmap) }, stats, extraLines, inpaintMask, beforeRender,
+    ) { work, detection, chars ->
+        renderAnalysis(work, detection, chars, params, stats, inpaintMask, parallel)
     }
 
     /**
@@ -241,7 +255,9 @@ object NightReadRenderer {
         sink: (NightTier, Bitmap?) -> Unit,
     ): Boolean {
         require(tiers.isNotEmpty()) { "renderTiers：至少要一檔" }
-        return withInference(page, detect, segment, stats, extraLines, inpaintMask, beforeRender) { work, detection, chars ->
+        return withInference(
+            page, { detect(it.bitmap) }, { segment(it.bitmap) }, stats, extraLines, inpaintMask, beforeRender,
+        ) { work, detection, chars ->
             renderTiersOn(work, detection, chars, base, tiers, stats, inpaintMask, parallel, sink)
         } != null
     }
@@ -259,8 +275,41 @@ object NightReadRenderer {
         parallel: Executor? = null,
         sink: (NightTier, Bitmap?) -> Unit,
     ) {
-        renderTiers(page, detect = detector::detect, segment = charSeg::segment, base = base, stats = stats,
-            extraLines = extraLines, inpaintMask = inpaintMask, tiers = tiers, parallel = parallel, sink = sink)
+        renderTiers(
+            page, detector, charSeg, beforeInference = {}, base = base, stats = stats,
+            extraLines = extraLines, inpaintMask = inpaintMask, tiers = tiers, parallel = parallel, sink = sink,
+        )
+    }
+
+    /**
+     * Native-object path with caller checkpoints; the same normalized lease reaches every model.
+     * Existing Bitmap callback overloads remain valid. Callers using those callbacks may independently
+     * reacquire a borrowed opaque-alpha Bitmap; use this overload to avoid those repeated scans.
+     * beforeInference runs immediately before each model operation, not during normalization.
+     */
+    fun renderTiers(
+        page: Bitmap,
+        detector: Detector,
+        charSeg: CharSegmenter,
+        beforeInference: () -> Unit,
+        base: NightReadParams = NightReadParams(),
+        stats: NightReadStats? = null,
+        extraLines: List<TextLine> = emptyList(),
+        inpaintMask: Bitmap? = null,
+        beforeRender: () -> Boolean = { true },
+        tiers: List<NightTier> = NightTier.entries,
+        parallel: Executor? = null,
+        sink: (NightTier, Bitmap?) -> Unit,
+    ): Boolean {
+        require(tiers.isNotEmpty()) { "renderTiers：至少要一檔" }
+        return withInference(
+            page,
+            { beforeInference(); detector.detectAnalysis(it) },
+            { beforeInference(); charSeg.segmentAnalysis(it) },
+            stats, extraLines, inpaintMask, beforeRender,
+        ) { work, detection, chars ->
+            renderTiersOn(work, detection, chars, base, tiers, stats, inpaintMask, parallel, sink)
+        } != null
     }
 
     /**
@@ -270,36 +319,53 @@ object NightReadRenderer {
      */
     private fun <T : Any> withInference(
         page: Bitmap,
-        detect: (Bitmap) -> Detection,
-        segment: (Bitmap) -> BooleanArray,
+        detect: (AnalysisRgb) -> Detection,
+        segment: (AnalysisRgb) -> BooleanArray,
         stats: NightReadStats?,
         extraLines: List<TextLine>,
         inpaintMask: Bitmap?,
         beforeRender: () -> Boolean,
-        body: (Bitmap, Detection, BooleanArray) -> T,
+        body: (AnalysisRgb, Detection, BooleanArray) -> T,
     ): T? {
         inpaintMask?.let { requireFitsPage(it, page) }
-        val work = scaleToBudget(page, stats)
-        try {
-            var t = System.nanoTime()
-            val detected = detect(work)
-            stats?.detectMs = (System.nanoTime() - t) / 1_000_000
-            val detection = if (extraLines.isEmpty()) {
-                detected
-            } else {
-                Detection(detected.lines + scaleLines(extraLines, work.width.toFloat() / page.width), detected.textMask)
-            }
+        // Interpretation precedes interpolation: filtering transparent RGB first loses the matte.
+        AnalysisRgb.acquire(page).use { source ->
+            val opaqueSource = source.bitmap
+            val work = scaleToBudget(opaqueSource, stats)
+            var scaledLease: AnalysisRgb? = null
             try {
-                t = System.nanoTime()
-                val chars = segment(work)
-                stats?.maskMs = (System.nanoTime() - t) / 1_000_000
-                if (!beforeRender()) return null
-                return body(work, detection, chars)
+                val input = if (work === opaqueSource) {
+                    source
+                } else {
+                    // Only this owned resize may change alpha metadata. It was produced from a
+                    // proven opaque input; the borrowed original (even an opaque PNG) is untouched.
+                    work.setHasAlpha(false)
+                    AnalysisRgb.acquire(work).also { scaledLease = it }
+                }
+                // The resize is complete and independent. Release an owned full-size matte now;
+                // a borrowed source is merely unleased and remains caller-owned. use is idempotent.
+                if (work !== opaqueSource) source.close()
+                var t = System.nanoTime()
+                val detected = detect(input)
+                stats?.detectMs = (System.nanoTime() - t) / 1_000_000
+                try {
+                    val detection = if (extraLines.isEmpty()) {
+                        detected
+                    } else {
+                        Detection(detected.lines + scaleLines(extraLines, work.width.toFloat() / page.width), detected.textMask)
+                    }
+                    t = System.nanoTime()
+                    val chars = segment(input)
+                    stats?.maskMs = (System.nanoTime() - t) / 1_000_000
+                    if (!beforeRender()) return null
+                    return body(input, detection, chars)
+                } finally {
+                    detected.textMask.recycle()
+                }
             } finally {
-                detected.textMask.recycle()
+                scaledLease?.close()
+                if (work !== opaqueSource) work.recycle()
             }
-        } finally {
-            if (work !== page) work.recycle()
         }
     }
 
@@ -317,10 +383,26 @@ object NightReadRenderer {
         inpaintMask: Bitmap? = null,
         parallel: Executor? = null,
     ): Bitmap {
+        inpaintMask?.let { requireFitsPage(it, page) }
+        return AnalysisRgb.acquire(page).use {
+            renderAnalysis(it, detection, charMask, params, stats, inpaintMask, parallel)
+        }
+    }
+
+    private fun renderAnalysis(
+        analysis: AnalysisRgb,
+        detection: Detection,
+        charMask: BooleanArray,
+        params: NightReadParams,
+        stats: NightReadStats?,
+        inpaintMask: Bitmap?,
+        parallel: Executor?,
+    ): Bitmap {
         val t = System.nanoTime()
+        val page = analysis.bitmap
         inpaintMask?.let { requireFitsPage(it, page) }
         val px = IntArray(page.width * page.height)
-        val input = toInput(page, detection, charMask, px, inpaintMask)
+        val input = toInput(analysis, detection, charMask, px, inpaintMask)
 
         // 分段計時：借 nightread 的除錯回呼記「上一段到這一段」的毫秒數；用只要段名的 NightReadStageTimer（函式庫不另掃整頁算
         // 遮罩計數，值只用段名），輸出不變。沒傳 stats 就不掛回呼。頁內並行時段的時間是重繪執行緒自己的牆鐘（並行分支算在等它的那一段）。
@@ -353,7 +435,7 @@ object NightReadRenderer {
      * [streamTiers]，這裡只轉 Bitmap、交 [sink]（交完就 recycle）與計時。計時見 [renderTiers]。
      */
     private fun renderTiersOn(
-        page: Bitmap,
+        analysis: AnalysisRgb,
         detection: Detection,
         charMask: BooleanArray,
         base: NightReadParams,
@@ -364,8 +446,9 @@ object NightReadRenderer {
         sink: (NightTier, Bitmap?) -> Unit,
     ) {
         val t = System.nanoTime()
+        val page = analysis.bitmap
         val px = IntArray(page.width * page.height)
-        val input = toInput(page, detection, charMask, px, inpaintMask)
+        val input = toInput(analysis, detection, charMask, px, inpaintMask)
 
         // 計時（只在傳了 stats 時掛回呼）：分析段同單檔；nightread 每檔合成前送 ("tier", k)，之後的段名加檔位前綴，
         // 那一檔的 tierMs 從這裡量到 Bitmap 建好。sink 的時間從 renderMs 與分段裡扣掉。
@@ -464,12 +547,13 @@ object NightReadRenderer {
      * 縮）→ `NightReadInput.inpaintMask`。
      */
     private fun toInput(
-        page: Bitmap,
+        analysis: AnalysisRgb,
         detection: Detection,
         charMask: BooleanArray,
         px: IntArray,
         inpaintMask: Bitmap?,
     ): NightReadInput {
+        val page = analysis.bitmap
         val w = page.width
         val h = page.height
         require(charMask.size == w * h) { "charMask 尺寸 ${charMask.size} ≠ 頁面 ${w}×$h" }

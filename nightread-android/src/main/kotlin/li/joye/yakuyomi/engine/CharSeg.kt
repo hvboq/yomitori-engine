@@ -34,6 +34,28 @@ interface CharSegmenter : AutoCloseable {
     }
 }
 
+/** Trusted-lease dispatch; custom implementations keep their existing Bitmap contract. */
+internal fun CharSegmenter.segmentAnalysis(input: AnalysisRgb): BooleanArray = when (this) {
+    is CsegSegmenter -> segmentAnalysis(input)
+    is YoloSegSegmenter -> segmentAnalysis(input)
+    is UnionCharSegmenter -> segmentAnalysis(input)
+    else -> segment(input.bitmap)
+}
+
+/** Bitmap boundaries only. Packed-RGB postprocessors intentionally ignore IntArray alpha bits. */
+private fun analysisPixels(input: AnalysisRgb): IntArray {
+    val page = input.bitmap
+    val pixels = IntArray(page.width * page.height)
+    page.getPixels(pixels, 0, page.width, 0, 0, page.width, page.height)
+    return pixels
+}
+
+internal fun csegPreprocessAnalysis(input: AnalysisRgb): CsegPost.Pre =
+    CsegPost.preprocess(analysisPixels(input), input.bitmap.width, input.bitmap.height)
+
+internal fun yoloPreprocessAnalysis(input: AnalysisRgb): YoloSegPost.Pre =
+    YoloSegPost.preprocess(analysisPixels(input), input.bitmap.width, input.bitmap.height)
+
 /**
  * CartoonSegmentation 的 RTMDet-Ins（`cartoonseg.ncnn.param/.bin`，pnnx 轉檔，fp16）。
  *
@@ -62,11 +84,16 @@ class CsegSegmenter(
 
     override fun segment(page: Bitmap): BooleanArray {
         check(handle != 0L) { "CsegSegmenter 已關閉" }
+        return AnalysisRgb.acquire(page).use { segmentAnalysis(it) }
+    }
+
+    /** Borrows the caller's normalized view; never closes or modifies it. */
+    internal fun segmentAnalysis(input: AnalysisRgb): BooleanArray {
+        check(handle != 0L) { "CsegSegmenter 已關閉" }
+        val page = input.bitmap
         val w = page.width
         val h = page.height
-        val px = IntArray(w * h)
-        page.getPixels(px, 0, w, 0, 0, w, h)
-        val pre = CsegPost.preprocess(px, w, h)
+        val pre = csegPreprocessAnalysis(input)
         val outs = CsegPost.allocOutputs()
         val rc = NcnnBackend.extract(
             handle, pre.chw, CsegPost.SIZE, CsegPost.SIZE, 3, CsegPost.OUT_NAMES, outs,
@@ -374,11 +401,16 @@ class YoloSegSegmenter(
 
     override fun segment(page: Bitmap): BooleanArray {
         check(handle != 0L) { "YoloSegSegmenter 已關閉" }
+        return AnalysisRgb.acquire(page).use { segmentAnalysis(it) }
+    }
+
+    /** Borrows the caller's normalized view; never closes or modifies it. */
+    internal fun segmentAnalysis(input: AnalysisRgb): BooleanArray {
+        check(handle != 0L) { "YoloSegSegmenter 已關閉" }
+        val page = input.bitmap
         val w = page.width
         val h = page.height
-        val px = IntArray(w * h)
-        page.getPixels(px, 0, w, 0, 0, w, h)
-        val pre = YoloSegPost.preprocess(px, w, h)
+        val pre = yoloPreprocessAnalysis(input)
         val outs = YoloSegPost.allocOutputs()
         val rc = NcnnBackend.extract(
             handle, pre.chw, YoloSegPost.SIZE, YoloSegPost.SIZE, 3, YoloSegPost.OUT_NAMES, outs,

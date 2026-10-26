@@ -38,8 +38,12 @@ class Detector(
      * out0=db（2ch，ch0=raw logits→Kotlin 補 sigmoid）、out1=mask（1ch，半/全解析度平台不定、已 sigmoid）。
      * 後處理＝[linesFromProbMap]（連通元件+minAreaRect+unclip；score=component-mean prob＝DB box_score_fast）。
      */
-    fun detect(page: Bitmap): Detection {
-        val pre = ImageOps.detectorChwDbnet(page, cfg.dbnetInputSize, cfg.detectUnsharp)
+    fun detect(page: Bitmap): Detection = AnalysisRgb.acquire(page).use(::detectAnalysis)
+
+    /** Borrow one page-owned RGB view; the caller keeps it alive through this synchronous call. */
+    fun detectAnalysis(input: AnalysisRgb): Detection {
+        val page = input.bitmap
+        val pre = ImageOps.detectorChwDbnet(input, cfg.dbnetInputSize, cfg.detectUnsharp)
         val inW = pre.w
         val inH = pre.h
         val area = inW * inH
@@ -112,9 +116,9 @@ class Detector(
             page: Bitmap,
             size: Int = DetectorConfig().dbnetInputSize,
             sharpen: Boolean = false,
-        ): DetectorInput {
-            val pre = ImageOps.detectorChwDbnet(page, size, sharpen)
-            return DetectorInput(pre.chw, pre.ratio, pre.w, pre.h)
+        ): DetectorInput = AnalysisRgb.acquire(page).use { input ->
+            val pre = ImageOps.detectorChwDbnet(input, size, sharpen)
+            DetectorInput(pre.chw, pre.ratio, pre.w, pre.h)
         }
 
         /**

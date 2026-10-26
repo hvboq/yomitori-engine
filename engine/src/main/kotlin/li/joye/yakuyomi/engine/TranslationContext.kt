@@ -31,7 +31,10 @@ data class TranslationContext(val semanticFingerprint: String) {
             horizontalContextPolicy: HorizontalOcrContextPolicy = HorizontalOcrContextPolicy.LEGACY_16,
             horizontalCropPolicy: HorizontalOcrCropPolicy = HorizontalOcrCropPolicy.UNIFORM,
         ): TranslationContext {
-            val fields = listOf("ocr-intentional-filter-v1", ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0")
+            val fields = listOf(
+                "ocr-intentional-filter-v1", AnalysisRgb.POLICY_ID,
+                ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0",
+            )
             val contextFields = when (horizontalContextPolicy) {
                 HorizontalOcrContextPolicy.LEGACY_16 -> fields
                 HorizontalOcrContextPolicy.GUARDED_32 ->
@@ -58,6 +61,7 @@ data class TranslationContext(val semanticFingerprint: String) {
             return fingerprint(
                 listOf(
                     "pipeline-target-selection-v1",
+                    AnalysisRgb.POLICY_ID,
                     // Fresh original-pixel enclosure can join columns into one complete source.
                     // Old pending IDs/targets must restart from the preserved original in the app.
                     "vertical-balloon-grouping-original-enclosure-v1",

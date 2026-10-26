@@ -106,154 +106,169 @@ class Pipeline(
 
     override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult = processPage(original, analysis)
 
-    private suspend fun processPage(page: Bitmap, previous: PageAnalysis?): PageResult = coroutineScope {
+    private suspend fun processPage(page: Bitmap, previous: PageAnalysis?): PageResult {
         val tWall = System.currentTimeMillis()
         var stage = "detect"
         var mask: Bitmap? = null
         var cleaned: Bitmap? = null
         var rendered: Bitmap? = null
+        var sourceRgb: AnalysisRgb? = null
+        var transferRequested = false
         var transferred = false
-        try {
-            currentCoroutineContext().ensureActive()
-            var detectMs = 0L
-            var initialOcrMs = 0L
-            val regions: List<TextRegion>
-            val previousStates: List<RegionState>?
-            val intentionallyKept = mutableSetOf<TextLine>()
-            if (previous == null) {
-                val tDet = System.currentTimeMillis()
-                val detection = detector.detect(page)
-                mask = detection.textMask
-                detectMs = System.currentTimeMillis() - tDet
-                currentCoroutineContext().ensureActive()
-                if (detection.lines.isEmpty()) {
-                    val progress = PageProgress(page.width, page.height, emptyList(), noTextDetected = true)
-                        .also { it.validateFor(page.width, page.height) }
-                    val analysis = PageAnalysis(requireNotNull(mask), emptyList(), progress)
+        return try {
+            val result = coroutineScope {
+                val context = currentCoroutineContext()
+                context.ensureActive()
+                // Reject an invalid journal before transparency can allocate a full-page RGB copy.
+                val savedProgress = previous?.let { saved ->
+                    stage = "resume"
+                    requireNotNull(saved.progress) { "Saved analysis has no resumable OCR progress" }.also { progress ->
+                        progress.validateFor(page.width, page.height)
+                        require(progress.hasPending) { "Saved OCR progress contains no pending regions" }
+                        require(!saved.mask.isRecycled && saved.mask.width == page.width && saved.mask.height == page.height) {
+                            "Saved OCR mask does not match original"
+                        }
+                    }
+                }
+                val input = AnalysisRgb.acquire(page) { context.ensureActive() }.also { sourceRgb = it }
+                var detectMs = 0L
+                var initialOcrMs = 0L
+                val regions: List<TextRegion>
+                val previousStates: List<RegionState>?
+                val intentionallyKept = mutableSetOf<TextLine>()
+                if (previous == null) {
+                    val tDet = System.currentTimeMillis()
+                    val detection = detector.detectAnalysis(input)
+                    mask = detection.textMask
+                    detectMs = System.currentTimeMillis() - tDet
                     currentCoroutineContext().ensureActive()
-                    transferred = true
+                    if (detection.lines.isEmpty()) {
+                        val progress = PageProgress(page.width, page.height, emptyList(), noTextDetected = true)
+                            .also { it.validateFor(page.width, page.height) }
+                        val analysis = PageAnalysis(requireNotNull(mask), emptyList(), progress)
+                        currentCoroutineContext().ensureActive()
+                        transferRequested = true
+                        return@coroutineScope PageResult.Skipped(
+                            "No text detected",
+                            PageStats(0, 0, 0, detectMs, 0, 0, 0, 0),
+                            analysis,
+                        )
+                    }
+                    stage = "ocr"
+                    val tOcr = System.currentTimeMillis()
+                    intentionallyKept += recognizeAnalysis(input, detection.lines)
+                    currentCoroutineContext().ensureActive()
+                    val groupingContext = currentCoroutineContext()
+                    regions = refineVerticalBalloonGroups(
+                        Grouping.group(detection.lines), page.width, page.height,
+                        readArgbRow = { x, y, row -> page.getPixels(row, 0, row.size, x, y, row.size, 1) },
+                        checkActive = { groupingContext.ensureActive() },
+                    )
+                    previousStates = null
+                    // Include the initial grouping cost in recognition, as before.
+                    initialOcrMs = System.currentTimeMillis() - tOcr
+                } else {
+                    val progress = requireNotNull(savedProgress)
+                    // Borrowed mask and mutable analysis stay caller-owned even on failure/cancellation.
+                    mask = requireNotNull(previous.mask.copy(Bitmap.Config.ARGB_8888, false)) { "Could not copy saved OCR mask" }
+                    regions = progress.toTextRegions()
+                    previousStates = progress.regions.map { it.state }
+                    progress.regions.zip(regions).forEach { (saved, region) ->
+                        saved.lines.zip(region.lines).forEach { (line, live) ->
+                            if (line.intentionallyKept) intentionallyKept += live
+                        }
+                    }
+                }
+                val lines = regions.flatMap { it.lines }
+                stage = "ocr"
+                val tOcr = System.currentTimeMillis()
+                val retryRegions = if (previousStates == null) regions else regions.filterIndexed { index, _ ->
+                    previousStates[index] == RegionState.OCR_PENDING
+                }
+                if (previousStates != null) {
+                    val unread = retryRegions.flatMap { it.lines }.filter { it.text.isBlank() && it !in intentionallyKept }
+                    intentionallyKept += recognizeAnalysis(input, unread)
+                }
+                currentCoroutineContext().ensureActive()
+                val selection = selectOcrRegions(retryRegions, intentionallyKept)
+                val textRegions = selection.ready
+                val ocrMs = initialOcrMs + System.currentTimeMillis() - tOcr
+                stage = "translate"
+                val tTr = System.currentTimeMillis()
+                var usage: Usage? = null
+                val sources = textRegions.map { it.sourceText }
+                val translations = if (sources.isEmpty()) emptyList() else when (translator) {
+                    is LlmTranslator -> translator.translateDetailed(sources).let { result ->
+                        if (result.error != null) {
+                            Log.e(TAG, "$stage failed: ${result.error}")
+                            return@coroutineScope PageResult.Failed(
+                                "$stage: ${result.error}",
+                                result.failure ?: ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.UNKNOWN),
+                            )
+                        }
+                        usage = result.usage
+                        result.translations
+                    }
+                    null -> sources
+                    else -> translator.translate(sources)
+                }
+                withInvalidTranslationResponse {
+                    check(translations.size == sources.size && translations.all { it.hasTranslationContent() }) {
+                        "Incomplete translation: expected ${sources.size} usable results, received ${translations.size}"
+                    }
+                }
+                textRegions.forEachIndexed { i, region -> region.translatedText = translations[i] }
+                currentCoroutineContext().ensureActive()
+                val translateMs = System.currentTimeMillis() - tTr
+                val kept = if (translator != null) TextFilter.apply(textRegions, cfg.translator.filterText) else textRegions
+                val states = resolvedRegionStates(regions, previousStates, selection, kept.toSet())
+                regions.forEachIndexed { index, region ->
+                    region.preserveOriginal = states[index] != RegionState.TRANSLATED
+                }
+                val translatedCount = states.count { it == RegionState.TRANSLATED }
+                val hasPending = states.any { it == RegionState.OCR_PENDING }
+                val progress = PageProgress.capture(page.width, page.height, regions, states, intentionallyKept)
+                val analysis = PageAnalysis(requireNotNull(mask), regions, progress)
+                // A resumed journal needs final progress even when every newly resolved group was
+                // intentionally kept. Returning Skipped would leave its old pending state open.
+                if (translatedCount == 0 && !hasPending && previous == null) {
+                    currentCoroutineContext().ensureActive()
+                    transferRequested = true
                     return@coroutineScope PageResult.Skipped(
-                        "No text detected",
-                        PageStats(0, 0, 0, detectMs, 0, 0, 0, 0),
+                        "All regions intentionally kept",
+                        PageStats(lines.size, regions.size, 0, detectMs, ocrMs, translateMs, 0, 0,
+                            promptTokens = usage?.promptTokens ?: 0, completionTokens = usage?.completionTokens ?: 0),
                         analysis,
                     )
                 }
-                stage = "ocr"
-                val tOcr = System.currentTimeMillis()
-                intentionallyKept += ocr.recognize(page, detection.lines)
-                currentCoroutineContext().ensureActive()
-                val groupingContext = currentCoroutineContext()
-                regions = refineVerticalBalloonGroups(
-                    Grouping.group(detection.lines), page.width, page.height,
-                    readArgbRow = { x, y, row -> page.getPixels(row, 0, row.size, x, y, row.size, 1) },
-                    checkActive = { groupingContext.ensureActive() },
-                )
-                previousStates = null
-                // Include the initial grouping cost in recognition, as before.
-                initialOcrMs = System.currentTimeMillis() - tOcr
-            } else {
-                stage = "resume"
-                val progress = requireNotNull(previous.progress) { "Saved analysis has no resumable OCR progress" }
-                progress.validateFor(page.width, page.height)
-                require(progress.hasPending) { "Saved OCR progress contains no pending regions" }
-                require(!previous.mask.isRecycled && previous.mask.width == page.width && previous.mask.height == page.height) {
-                    "Saved OCR mask does not match original"
-                }
-                // Borrowed mask and mutable analysis stay caller-owned even on failure/cancellation.
-                mask = requireNotNull(previous.mask.copy(Bitmap.Config.ARGB_8888, false)) { "Could not copy saved OCR mask" }
-                regions = progress.toTextRegions()
-                previousStates = progress.regions.map { it.state }
-                progress.regions.zip(regions).forEach { (saved, region) ->
-                    saved.lines.zip(region.lines).forEach { (line, live) ->
-                        if (line.intentionallyKept) intentionallyKept += live
-                    }
-                }
-            }
-            val lines = regions.flatMap { it.lines }
-            stage = "ocr"
-            val tOcr = System.currentTimeMillis()
-            val retryRegions = if (previousStates == null) regions else regions.filterIndexed { index, _ ->
-                previousStates[index] == RegionState.OCR_PENDING
-            }
-            if (previousStates != null) {
-                val unread = retryRegions.flatMap { it.lines }.filter { it.text.isBlank() && it !in intentionallyKept }
-                intentionallyKept += ocr.recognize(page, unread)
-            }
-            currentCoroutineContext().ensureActive()
-            val selection = selectOcrRegions(retryRegions, intentionallyKept)
-            val textRegions = selection.ready
-            val ocrMs = initialOcrMs + System.currentTimeMillis() - tOcr
-            stage = "translate"
-            val tTr = System.currentTimeMillis()
-            var usage: Usage? = null
-            val sources = textRegions.map { it.sourceText }
-            val translations = if (sources.isEmpty()) emptyList() else when (translator) {
-                is LlmTranslator -> translator.translateDetailed(sources).let { result ->
-                    if (result.error != null) {
-                        Log.e(TAG, "$stage failed: ${result.error}")
-                        return@coroutineScope PageResult.Failed(
-                            "$stage: ${result.error}",
-                            result.failure ?: ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.UNKNOWN),
-                        )
-                    }
-                    usage = result.usage
-                    result.translations
-                }
-                null -> sources
-                else -> translator.translate(sources)
-            }
-            withInvalidTranslationResponse {
-                check(translations.size == sources.size && translations.all { it.hasTranslationContent() }) {
-                    "Incomplete translation: expected ${sources.size} usable results, received ${translations.size}"
-                }
-            }
-            textRegions.forEachIndexed { i, region -> region.translatedText = translations[i] }
-            currentCoroutineContext().ensureActive()
-            val translateMs = System.currentTimeMillis() - tTr
-            val kept = if (translator != null) TextFilter.apply(textRegions, cfg.translator.filterText) else textRegions
-            val states = resolvedRegionStates(regions, previousStates, selection, kept.toSet())
-            regions.forEachIndexed { index, region ->
-                region.preserveOriginal = states[index] != RegionState.TRANSLATED
-            }
-            val translatedCount = states.count { it == RegionState.TRANSLATED }
-            val hasPending = states.any { it == RegionState.OCR_PENDING }
-            val progress = PageProgress.capture(page.width, page.height, regions, states, intentionallyKept)
-            val analysis = PageAnalysis(requireNotNull(mask), regions, progress)
-            // A resumed journal needs final progress even when every newly resolved group was
-            // intentionally kept. Returning Skipped would leave its old pending state open.
-            if (translatedCount == 0 && !hasPending && previous == null) {
-                currentCoroutineContext().ensureActive()
-                transferred = true
-                return@coroutineScope PageResult.Skipped(
-                    "All regions intentionally kept",
-                    PageStats(lines.size, regions.size, 0, detectMs, ocrMs, translateMs, 0, 0,
-                        promptTokens = usage?.promptTokens ?: 0, completionTokens = usage?.completionTokens ?: 0),
-                    analysis,
-                )
-            }
 
-            var inpaintMs = 0L
-            var renderMs = 0L
-            if (translatedCount == 0) {
-                rendered = requireNotNull(page.copy(Bitmap.Config.ARGB_8888, true)) { "Could not copy partial OCR page" }
-            } else {
-                stage = "inpaint"
-                val tIp = System.currentTimeMillis()
-                // Always render against the original; prior successful targets never re-enter the API.
-                cleaned = inpainter.inpaint(page, regions, requireNotNull(mask))
-                inpaintMs = System.currentTimeMillis() - tIp
+                var inpaintMs = 0L
+                var renderMs = 0L
+                if (translatedCount == 0) {
+                    rendered = requireNotNull(page.copy(Bitmap.Config.ARGB_8888, true)) { "Could not copy partial OCR page" }
+                } else {
+                    stage = "inpaint"
+                    val tIp = System.currentTimeMillis()
+                    // Always render against the original; prior successful targets never re-enter the API.
+                    cleaned = inpainter.inpaintAnalysis(page, input, regions, requireNotNull(mask))
+                    inpaintMs = System.currentTimeMillis() - tIp
+                    currentCoroutineContext().ensureActive()
+                    stage = "render"
+                    val tRn = System.currentTimeMillis()
+                    rendered = Renderer.render(requireNotNull(cleaned), regions, cfg.render, typeface)
+                    renderMs = System.currentTimeMillis() - tRn
+                }
                 currentCoroutineContext().ensureActive()
-                stage = "render"
-                val tRn = System.currentTimeMillis()
-                rendered = Renderer.render(cleaned, regions, cfg.render, typeface)
-                renderMs = System.currentTimeMillis() - tRn
+                val stats = PageStats(lines.size, regions.size, translatedCount, detectMs, ocrMs, translateMs, inpaintMs, renderMs,
+                    System.currentTimeMillis() - tWall, usage?.promptTokens ?: 0, usage?.completionTokens ?: 0)
+                currentCoroutineContext().ensureActive()
+                val output = requireNotNull(rendered)
+                transferRequested = true
+                if (hasPending) PageResult.Partial(output, stats, analysis) else PageResult.Translated(output, stats, analysis)
             }
-            currentCoroutineContext().ensureActive()
-            val stats = PageStats(lines.size, regions.size, translatedCount, detectMs, ocrMs, translateMs, inpaintMs, renderMs,
-                System.currentTimeMillis() - tWall, usage?.promptTokens ?: 0, usage?.completionTokens ?: 0)
-            currentCoroutineContext().ensureActive()
-            transferred = true
-            if (hasPending) PageResult.Partial(rendered, stats, analysis) else PageResult.Translated(rendered, stats, analysis)
+            // A custom component may launch structured children. Transfer only after they finish.
+            transferred = transferRequested
+            result
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -266,8 +281,13 @@ class Pipeline(
                 mask?.recycle()
                 rendered?.recycle()
             }
+            // All structured detector/OCR/inpaint children have returned before releasing this view.
+            sourceRgb?.close()
         }
     }
+
+    private suspend fun recognizeAnalysis(input: AnalysisRgb, lines: List<TextLine>): Set<TextLine> =
+        if (ocr is Ocr) ocr.recognizeAnalysis(input, lines) else ocr.recognize(input.bitmap, lines)
 
     /**
      * 單緒暖機：對 detector / OCR / 去字三個原生 session 各空跑一次推論，完成首次 lazy 初始化。

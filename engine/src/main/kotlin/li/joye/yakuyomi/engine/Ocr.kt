@@ -123,7 +123,20 @@ class Ocr(
         page: Bitmap,
         lines: List<TextLine>,
         bicubic: Boolean,
+    ): Set<TextLine> {
+        val context = currentCoroutineContext()
+        return AnalysisRgb.acquire(page) { context.ensureActive() }.use { input ->
+            recognizeAnalysis(input, lines, bicubic)
+        }
+    }
+
+    /** Borrow a page-owned RGB view rather than scanning the same opaque page for every stage. */
+    internal suspend fun recognizeAnalysis(
+        input: AnalysisRgb,
+        lines: List<TextLine>,
+        bicubic: Boolean = cfg.useBicubic,
     ): Set<TextLine> = coroutineScope {
+        val page = input.bitmap
         val call = diagnostics?.beginCall()
         val attempts = ocrRecoveryAttempts(cfg.stripPad, bicubic)
         suspend fun recognizeLine(index: Int, line: TextLine): TextLine? {

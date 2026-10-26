@@ -9,6 +9,8 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * 去字（text removal）。真機 A/B 定案＝兩門別，皆純 NCNN（`.param`/`.bin`）：
@@ -45,74 +47,95 @@ class Inpainter(
         check(ncnnHandle != 0L) { "NCNN AOT 模型載入失敗：$modelPath" }
     }
 
-    suspend fun inpaint(page: Bitmap, regions: List<TextRegion>, textMask: Bitmap): Bitmap = coroutineScope {
+    suspend fun inpaint(page: Bitmap, regions: List<TextRegion>, textMask: Bitmap): Bitmap {
+        val context = currentCoroutineContext()
+        return AnalysisRgb.acquire(page) { context.ensureActive() }.use { input ->
+            inpaintAnalysis(page, input, regions, textMask)
+        }
+    }
+
+    /** Only RGB model/background input is flattened; output and certainty checks retain original ARGB. */
+    internal suspend fun inpaintAnalysis(
+        page: Bitmap,
+        input: AnalysisRgb,
+        regions: List<TextRegion>,
+        textMask: Bitmap,
+    ): Bitmap {
+        val source = input.bitmap
+        require(source.width == page.width && source.height == page.height) { "RGB analysis dimensions differ" }
         val w = page.width
         val h = page.height
+        currentCoroutineContext().ensureActive()
         val result = page.copy(Bitmap.Config.ARGB_8888, true)
         var transferred = false
-        try {
-            // seg 細筆畫遮罩 ∩ 保留區 bbox（外擴 bboxPad）再膨脹：只動筆畫、限制在翻譯過的區（SFX/未譯留原圖，§11）。
-            val maskPx = buildSegMask(regions, textMask, w, h)
+        return try {
+            val output = coroutineScope {
+                currentCoroutineContext().ensureActive()
+                // seg 細筆畫遮罩 ∩ 保留區 bbox（外擴 bboxPad）再膨脹：只動筆畫、限制在翻譯過的區（SFX/未譯留原圖，§11）。
+                val maskPx = buildSegMask(regions, textMask, w, h)
 
-            if (cfg.method == "boxfill") {
-                // 逐區平塗背景色：白泡乾淨無殘留、忙碌區是平色塊（要品質用 aot）。
-                val px = IntArray(w * h); result.getPixels(px, 0, w, 0, 0, w, h)
-                val tightPx = IntArray(w * h); textMask.getPixels(tightPx, 0, w, 0, 0, w, h)
-                for (r in regions.filterNot { it.preserveOriginal }) {
-                    val s = bgStats(px, tightPx, r, w, h)
-                    r.onArt = false; r.dbgStd = s.std; r.dbgWhite = s.meanLum // dbg 值給 sandbox 去背比較標框
-                    flatFill(result, maskPx, r, s.color, cfg.bboxPad, w, h)
+                if (cfg.method == "boxfill") {
+                    // 逐區平塗背景色：白泡乾淨無殘留、忙碌區是平色塊（要品質用 aot）。
+                    val px = IntArray(w * h); source.getPixels(px, 0, w, 0, 0, w, h)
+                    val tightPx = IntArray(w * h); textMask.getPixels(tightPx, 0, w, 0, 0, w, h)
+                    for (r in regions.filterNot { it.preserveOriginal }) {
+                        val s = bgStats(px, tightPx, r, w, h)
+                        r.onArt = false; r.dbgStd = s.std; r.dbgWhite = s.meanLum // dbg 值給 sandbox 去背比較標框
+                        flatFill(result, maskPx, r, s.color, cfg.bboxPad, w, h)
+                    }
+                    return@coroutineScope result
                 }
-                transferred = true
-                return@coroutineScope result
-            }
 
-            // Do not hallucinate colored ink in demonstrably flat balloons. Classification reads
-            // original pixels only; a failed/undersampled classification always keeps AOT.
-            val radius = (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1)
-            val automatic = regions.filterNot { it.preserveOriginal }.mapNotNull { region ->
-                region.onArt = true
-                removalBounds(region, cfg.bboxPad.coerceAtLeast(0) + radius, w, h)?.let { bounds ->
-                    val background = flatBackground(page, textMask, bounds) ?: run {
-                        // Padding may touch an edge although every pixel to remove has a complete
-                        // source collar. Keep prior evidence when valid; otherwise evaluate the
-                        // actual mask support with the same strict RGB/spatial requirements.
-                        activeMaskBounds(maskPx, w, bounds)?.takeIf { it != bounds }?.let { support ->
-                            flatBackground(page, textMask, support)
+                // Do not hallucinate colored ink in demonstrably flat balloons. Classification reads
+                // original pixels only; a failed/undersampled classification always keeps AOT.
+                val radius = (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1)
+                val automatic = regions.filterNot { it.preserveOriginal }.mapNotNull { region ->
+                    region.onArt = true
+                    removalBounds(region, cfg.bboxPad.coerceAtLeast(0) + radius, w, h)?.let { bounds ->
+                        val background = flatBackground(page, textMask, bounds) ?: run {
+                            // Padding may touch an edge although every pixel to remove has a complete
+                            // source collar. Keep prior evidence when valid; otherwise evaluate the
+                            // actual mask support with the same strict RGB/spatial requirements.
+                            activeMaskBounds(maskPx, w, bounds)?.takeIf { it != bounds }?.let { support ->
+                                flatBackground(page, textMask, support)
+                            }
                         }
+                        if (background != null) {
+                            region.dbgStd = background.channelStd
+                            region.dbgWhite = background.meanLum
+                        }
+                        region to FlatBackgroundCandidate(bounds, background)
                     }
-                    if (background != null) {
-                        region.dbgStd = background.channelStd
-                        region.dbgWhite = background.meanLum
-                    }
-                    region to FlatBackgroundCandidate(bounds, background)
                 }
-            }
-            val candidates = automatic.map { it.second }
-            automatic.forEachIndexed { index, (region, candidate) ->
-                val background = candidate.background ?: return@forEachIndexed
-                flatFillAutomatic(result, maskPx, candidate.bounds, background.color, flatBackgroundBlockers(index, candidates))
-                // Overlap with an uncertain/different-color region may leave some pixels for AOT.
-                region.onArt = hasMaskPixels(maskPx, w, candidate.bounds)
-            }
-            if (maskPx.none { (it and 0xFF) > 127 }) {
-                transferred = true
-                return@coroutineScope result
-            }
-            val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            try {
-                maskBmp.setPixels(maskPx, 0, w, 0, 0, w, h)
-                val reconstructed = runWholeAot(page, maskBmp, w, h)
+                val candidates = automatic.map { it.second }
+                automatic.forEachIndexed { index, (region, candidate) ->
+                    val background = candidate.background ?: return@forEachIndexed
+                    flatFillAutomatic(result, maskPx, candidate.bounds, background.color, flatBackgroundBlockers(index, candidates))
+                    // Overlap with an uncertain/different-color region may leave some pixels for AOT.
+                    region.onArt = hasMaskPixels(maskPx, w, candidate.bounds)
+                }
+                if (maskPx.none { (it and 0xFF) > 127 }) {
+                    return@coroutineScope result
+                }
+                val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 try {
-                    compositePixels(result, maskPx, reconstructed)
+                    maskBmp.setPixels(maskPx, 0, w, 0, 0, w, h)
+                    val reconstructed = runWholeAot(source, maskBmp, w, h)
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        compositePixels(result, maskPx, reconstructed)
+                    } finally {
+                        reconstructed.recycle()
+                    }
+                    result
                 } finally {
-                    reconstructed.recycle()
+                    maskBmp.recycle()
                 }
-                transferred = true
-                result
-            } finally {
-                maskBmp.recycle()
             }
+            // Scope-completion cancellation must recycle an output that no caller received.
+            currentCoroutineContext().ensureActive()
+            transferred = true
+            output
         } finally {
             // Includes mask creation, background analysis and boxfill failures, not only native AOT.
             if (!transferred) result.recycle()

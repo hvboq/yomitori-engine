@@ -247,7 +247,7 @@ object Renderer {
         val bw = x1 - x0
         val bh = y1 - y0
         val px = IntArray(bw * bh)
-        page.getPixels(px, 0, bw, x0, y0, bw, bh)
+        AnalysisRgb.readWhitePixels(page, px, 0, bw, x0, y0, bw, bh)
         var sum = 0.0
         for (p in px) {
             sum += 0.299 * ((p shr 16) and 0xFF) + 0.587 * ((p shr 8) and 0xFF) + 0.114 * (p and 0xFF)

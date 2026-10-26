@@ -225,27 +225,31 @@ class TranslationContextTest {
         assertEquals(contextFor(engine), TranslationContext.forPipeline(translator, ocr, null))
     }
 
-    @Test fun everyLegacyOcrFingerprintRemainsByteCompatibleWithThePreCandidatePolicy() {
+    @Test fun everyLegacyHorizontalContextIncludesTheWhiteAnalysisPolicy() {
         val contexts = (0..50).map { value ->
             val implicit = TranslationContext.forOcrPolicy(value)
             assertEquals(implicit, TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.LEGACY_16))
             implicit.semanticFingerprint
         }
-        assertEquals("2947e8d3b0cf9719cd9743767fc80945e9354378ccb13d21956ed71fd47fa8a9", contexts[0])
+        assertEquals("6969e65cf89e7750dd63ab18e5a6bda8f06f1611ca5f35c21de0a05a697f1780", contexts[0])
         val vector = MessageDigest.getInstance("SHA-256").digest(contexts.joinToString("\n").toByteArray())
             .joinToString("") { "%02x".format(it) }
-        // Frozen digest of all51 old fingerprints, independently computed before adding the policy.
-        assertEquals("0c0dd1b20c9f7f22ad13623c31902d7d09192adcc9598a8166e3167a927d9176", vector)
+        // Fixed vector of all51 thresholds after adding the source interpretation policy.
+        assertEquals("85047ef06c33d82007e1cef01241c850dad1e2c4cbc725d1cc629a83ba99be47", vector)
+        assertNotEquals("2947e8d3b0cf9719cd9743767fc80945e9354378ccb13d21956ed71fd47fa8a9", contexts[0])
+        assertNotEquals("0c0dd1b20c9f7f22ad13623c31902d7d09192adcc9598a8166e3167a927d9176", vector)
     }
 
-    @Test fun everyGuarded32OcrFingerprintRemainsByteCompatibleWithTheProductionPolicy() {
+    @Test fun everyGuarded32ContextIncludesTheWhiteAnalysisPolicy() {
         val contexts = (0..50).map { value ->
             TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.GUARDED_32).semanticFingerprint
         }
-        assertEquals("db1c82f4adad3c48d2755998063c4c7ffc4db906dc1887aa694e40bfa2d0f437", contexts[0])
+        assertEquals("7984e384be0939290dfc109af6b4f242fcdd42585fa53e308fd77ed0cdbc0d51", contexts[0])
         val vector = MessageDigest.getInstance("SHA-256").digest(contexts.joinToString("\n").toByteArray())
             .joinToString("") { "%02x".format(it) }
-        assertEquals("98d19b1d05ffaf7fff5a8d9e3c261bcc21ace972b40147f89eb3739616da3f83", vector)
+        assertEquals("d3550f88bb8c06b922eb62dd21af62e866b49ccc6a57c0b9d96651b4041a52d8", vector)
+        assertNotEquals("db1c82f4adad3c48d2755998063c4c7ffc4db906dc1887aa694e40bfa2d0f437", contexts[0])
+        assertNotEquals("98d19b1d05ffaf7fff5a8d9e3c261bcc21ace972b40147f89eb3739616da3f83", vector)
     }
 
     @Test fun diagnostic48HasASeparateFixedContractWithoutChangingTheProductionDefault() {
@@ -253,13 +257,13 @@ class TranslationContextTest {
         val contexts = (0..50).map { value -> TranslationContext.forOcrPolicy(value, policy) }
         assertEquals(51, contexts.toSet().size)
         assertEquals(
-            "fd445a26505d054ae4d20fd22b6346823bfac8ff2f89ea61c92ccbe61313c49c",
+            "b95b71fe48c9e00f505a6e83ba28734e96fd53223b7d3bf1d2ab0f369593c21b",
             contexts[0].semanticFingerprint,
         )
         val vector = MessageDigest.getInstance("SHA-256")
             .digest(contexts.joinToString("\n") { it.semanticFingerprint }.toByteArray())
             .joinToString("") { "%02x".format(it) }
-        assertEquals("f485253b52795332281512d7065b2b5f21f7f60783b0c534855499a2f6099d60", vector)
+        assertEquals("29005dfe3b9bddebb2cec6fe3be51c5643a87d3d884457b1f54eb201b9a69bd6", vector)
         for (value in 0..50) {
             assertNotEquals(
                 TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.LEGACY_16), contexts[value],
@@ -299,7 +303,7 @@ class TranslationContextTest {
         )
     }
 
-    @Test fun productionDefaultContextUsesItsActualPolicyWhileTheLegacyHelperStaysCompatible() {
+    @Test fun productionDefaultAndLegacyHorizontalHelpersUseTheSameSourcePolicy() {
         val engine = EngineConfig(translator = koreanConfig())
         assertEquals(HorizontalOcrContextPolicy.GUARDED_32, engine.ocr.horizontalContextPolicy)
         val actual = TranslationContext.forOcrPolicy(engine.ocr.ignoreBubble, engine.ocr.horizontalContextPolicy)
@@ -319,7 +323,7 @@ class TranslationContextTest {
         )
     }
 
-    @Test fun uniformCropKeepsAllExistingContextsWhileDiagnosticCropGetsASeparateIdentity() {
+    @Test fun uniformCropAndDiagnosticCropKeepSeparateWhiteAnalysisIdentities() {
         val diagnosticContexts = mutableListOf<TranslationContext>()
         for (policy in HorizontalOcrContextPolicy.entries) {
             for (ignoreBubble in 0..50) {
@@ -341,11 +345,11 @@ class TranslationContextTest {
                 it, HorizontalOcrContextPolicy.GUARDED_32, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
             ).semanticFingerprint
         }
-        assertEquals("4440b17da4808aa8ef94ba2a2185779c81fa19f1dc55d8ba7e956cc5c60a6186", guarded32Diagnostic[0])
+        assertEquals("49ff8560f94d14bd4b732b74484e60369b114e6eb49099e5fe4602e130f1e3a8", guarded32Diagnostic[0])
         val vector = MessageDigest.getInstance("SHA-256")
             .digest(guarded32Diagnostic.joinToString("\n").toByteArray())
             .joinToString("") { "%02x".format(it) }
-        assertEquals("152c2818f90a12d8c78c5a45037c493385ff842acc71b6d53855c365fc818275", vector)
+        assertEquals("162b25fcc32924bdce6b17ac25c0ef2932de5264b18a25e787af9865c7229d28", vector)
         for (inactive in listOf(Int.MIN_VALUE, -1, 51, Int.MAX_VALUE)) {
             assertEquals(
                 guarded32Diagnostic[0],
@@ -364,6 +368,52 @@ class TranslationContextTest {
             baseline,
             diagnostic.copy(ocr = diagnostic.ocr.copy(horizontalCropPolicy = HorizontalOcrCropPolicy.UNIFORM)),
         )
+    }
+
+    @Test fun preWhiteAnalysisSavedContextsCannotReuseTargets() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        for (policy in HorizontalOcrContextPolicy.entries) {
+            for (crop in HorizontalOcrCropPolicy.entries) {
+                for (ignoreBubble in 0..50) {
+                    // Historical fields deliberately omit the new source-alpha policy. Keeping
+                    // this independent fixture rejects reuse of pre-policy targets for every mode.
+                    val oldFields = listOf("ocr-intentional-filter-v1", ignoreBubble.toString()) +
+                        when (policy) {
+                            HorizontalOcrContextPolicy.LEGACY_16 -> emptyList()
+                            HorizontalOcrContextPolicy.GUARDED_32 ->
+                                listOf("horizontal-white-context32-stemmed-ring-fallback16-v1")
+                            HorizontalOcrContextPolicy.GUARDED_48_DIAGNOSTIC ->
+                                listOf("horizontal-white-context48-stemmed-ring-fallback16-diagnostic-v1")
+                        } + when (crop) {
+                            HorizontalOcrCropPolicy.UNIFORM -> emptyList()
+                            HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC ->
+                                listOf("horizontal-crop-config4-attempt4-x4-y2-diagnostic-v1")
+                        }
+                    val oldOcr = historicalContext(oldFields)
+                    val newOcr = TranslationContext.forOcrPolicy(ignoreBubble, policy, crop)
+                    assertNotEquals(oldOcr, newOcr)
+                    fun oldPipeline(ocr: TranslationContext) = historicalContext(listOf(
+                        "pipeline-target-selection-v1", "vertical-balloon-grouping-original-enclosure-v1",
+                        translator.semanticFingerprint, ocr.semanticFingerprint, "text-filter-v1", "absent", "",
+                    ))
+                    val current = TranslationContext.forPipeline(translator, newOcr, null)
+                    assertNotEquals(oldPipeline(oldOcr), current)
+                    // The pipeline's source interpretation also changes for a stable custom OCR
+                    // context; relying only on the built-in Ocr fingerprint would miss that case.
+                    assertNotEquals(oldPipeline(newOcr), current)
+                }
+            }
+        }
+    }
+
+    private fun historicalContext(fields: List<String>): TranslationContext {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fields.forEach { field ->
+            val bytes = field.toByteArray(Charsets.UTF_8)
+            digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(bytes.size).array())
+            digest.update(bytes)
+        }
+        return TranslationContext(digest.digest().joinToString("") { "%02x".format(it) })
     }
 
     private fun contextFor(cfg: EngineConfig): TranslationContext? = TranslationContext.forPipeline(
