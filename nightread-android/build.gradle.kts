@@ -16,6 +16,7 @@ android {
 
     defaultConfig {
         minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -38,5 +39,7 @@ dependencies {
     // NightReadParams、NightTier 等出現在公開 API（fork 要拿到 nightread 型別）
     api("li.joye.yakuyomi:nightread:0.1.0")
 
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("junit:junit:4.13.2")
     testImplementation("junit:junit:4.13.2")
 }

@@ -163,16 +163,49 @@ object NcnnBackend {
     /** 載入 .param/.bin，回 native handle（純 CPU；NEON/Winograd、ncnn 預設緒數）；0=失敗。 */
     fun createNet(paramPath: String, binPath: String): Long {
         ensureThreadPool()
-        return createNetNative(paramPath, binPath)
+        return loadPinnedNet({ paramPath }, binPath) { pinnedParam, pinnedBin ->
+            createNetNative(pinnedParam, pinnedBin)
+        }
     }
 
     /**
      * [createNet] 加選項：numThreads（>0 才設；OCR 並發模式設 1）、fp16Storage／fp16Arith 分開控制半精度
      * （storage=權重與中間值存 fp16、arith=用 fp16 指令算；transformer 若半精度算術讀錯字，可只留 storage）。
      */
-    fun createNetEx(paramPath: String, binPath: String, numThreads: Int, fp16Storage: Boolean, fp16Arith: Boolean): Long {
+    fun createNetEx(paramPath: String, binPath: String, numThreads: Int, fp16Storage: Boolean, fp16Arith: Boolean): Long =
+        createNetEx({ paramPath }, binPath, numThreads, fp16Storage, fp16Arith)
+
+    /**
+     * [createNetEx] overload whose [selectParam] runs atomically with read-only file pinning
+     * before native loading starts outside the short file-name monitor.
+     */
+    fun createNetEx(
+        selectParam: () -> String,
+        binPath: String,
+        numThreads: Int,
+        fp16Storage: Boolean,
+        fp16Arith: Boolean,
+    ): Long {
         ensureThreadPool()
-        return createNetExNative(paramPath, binPath, numThreads, fp16Storage, fp16Arith)
+        return loadPinnedNet(selectParam, binPath) { pinnedParam, pinnedBin ->
+            createNetExNative(pinnedParam, pinnedBin, numThreads, fp16Storage, fp16Arith)
+        }
+    }
+
+    private fun loadPinnedNet(
+        selectParam: () -> String,
+        binPath: String,
+        load: (String, String) -> Long,
+    ): Long {
+        var handle = 0L
+        try {
+            return ModelFileAccess.withPinnedPair(selectParam, binPath) { pinnedParam, pinnedBin ->
+                load(pinnedParam, pinnedBin).also { handle = it }
+            }
+        } catch (t: Throwable) {
+            if (handle != 0L) releaseNet(handle)
+            throw t
+        }
     }
 
     /** 依 [flavor] 建 Net：指定緒數走 [createNetEx]（fp16 全開＝與 [createNet] 只差緒數），否則 [createNet]。 */
@@ -222,11 +255,14 @@ object NcnnBackend {
         check(available) { "NCNN backend is unavailable" }
         val output = LongArray(NcnnLoadDiagnosticCodec.LOAD_LONGS)
         ensureThreadPool()
-        val handle = createNetLoadDiagnosticNative(
-            paramPath, binPath, numThreads, fp16Storage, fp16Arith, useEx, disableWinograd, output,
-        )
+        var handle = 0L
         var transferred = false
         try {
+            ModelFileAccess.withPinnedPair({ paramPath }, binPath) { pinnedParam, pinnedBin ->
+                handle = createNetLoadDiagnosticNative(
+                    pinnedParam, pinnedBin, numThreads, fp16Storage, fp16Arith, useEx, disableWinograd, output,
+                )
+            }
             val report = NcnnLoadDiagnosticCodec.decodeLoad(output, handle != 0L)
             val owner = NcnnDiagnosticNet(
                 handle,
@@ -275,10 +311,13 @@ object NcnnBackend {
      * [NcnnLowPriorityHook.aroundLockedForward]（夜讀在那裡暫時拉回一般優先權）。夜讀帶掛鉤時，等翻譯期間每
      * [LOW_PRIORITY_POLL_MS] 問一次 [NcnnLowPriorityHook.shouldAbort]，暫停／讓路時不必等到翻譯空檔。
      */
-    private val ncnnLock = Any()
+    private val ncnnLock = ReentrantLock(true)
 
     /** 目前執行緒是否持有 [ncnnLock]（JVM 測試用：驗證掛鉤包住整段持鎖）。 */
-    internal fun holdsNcnnLock(): Boolean = Thread.holdsLock(ncnnLock)
+    internal fun holdsNcnnLock(): Boolean = ncnnLock.isHeldByCurrentThread
+
+    /** 指定執行緒是否正在 [ncnnLock] 的等待佇列中（JVM 測試用：驗證公平鎖排隊狀態）。 */
+    internal fun hasQueuedNcnnLockThread(thread: Thread): Boolean = ncnnLock.hasQueuedThread(thread)
 
     /** 帶掛鉤的上鎖路徑：拿到鎖時翻譯又來了 → 放掉鎖、出掛鉤後回到翻譯優先閘重等（見 [forward]）。 */
     private object RetryGate
@@ -305,7 +344,12 @@ object NcnnBackend {
         if (!lowPriority) {
             gateLock.withLock { hiWaiters++ }
             try {
-                return synchronized(ncnnLock) { block() }
+                ncnnLock.lock()
+                try {
+                    return block()
+                } finally {
+                    ncnnLock.unlock()
+                }
             } finally {
                 gateLock.withLock {
                     hiWaiters--
@@ -335,22 +379,41 @@ object NcnnBackend {
                 continue
             }
             if (hook == null) {
-                synchronized(ncnnLock) {
+                ncnnLock.lock()
+                try {
                     // 拿到鎖時翻譯又來了 → 放掉、讓它先
                     if (hiWaiters == 0) return block()
+                } finally {
+                    ncnnLock.unlock()
                 }
                 continue
             }
             // ★ 掛鉤包住整段持鎖（取鎖前進、放鎖後出，見 [NcnnLowPriorityHook.aroundLockedForward]）：拿到鎖才進掛鉤的話，
             // 取鎖到拉回優先權之間、還原優先權到放鎖之間都是低優先權持鎖，被翻譯那邊的 CPU 工作搶走時翻譯反而在鎖外等它。
             val r = hook.aroundLockedForward<Any?> {
-                synchronized(ncnnLock) {
-                    if (hiWaiters != 0) {
-                        RetryGate // 拿到鎖時翻譯又來了 → 放掉、讓它先
+                if (hiWaiters != 0) {
+                    RetryGate
+                } else {
+                    val acquired = try {
+                        ncnnLock.tryLock(LOW_PRIORITY_POLL_MS, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw NcnnForwardAbortedException("等全域鎖時被中斷")
+                    }
+                    if (!acquired) {
+                        RetryGate
                     } else {
-                        // 等 ncnnLock 期間（別頁的夜讀前向）可能已經要放棄了；鎖序＝ncnnLock → 呼叫端的鎖（掛鉤不會回頭拿 ncnnLock）
-                        if (hook.shouldAbort()) throw NcnnForwardAbortedException()
-                        block()
+                        try {
+                            if (hiWaiters != 0) {
+                                RetryGate // 拿到鎖時翻譯又來了 → 放掉、讓它先
+                            } else {
+                                // 等 ncnnLock 期間（別頁的夜讀前向）可能已經要放棄了；鎖序＝ncnnLock → 呼叫端的鎖（掛鉤不會回頭拿 ncnnLock）
+                                if (hook.shouldAbort()) throw NcnnForwardAbortedException()
+                                block()
+                            }
+                        } finally {
+                            ncnnLock.unlock()
+                        }
                     }
                 }
             }
@@ -358,6 +421,7 @@ object NcnnBackend {
                 @Suppress("UNCHECKED_CAST")
                 return r as T
             }
+            if (hook.shouldAbort()) throw NcnnForwardAbortedException()
         }
     }
 
@@ -367,7 +431,53 @@ object NcnnBackend {
 
     private external fun extractNative(handle: Long, chw: FloatArray, inW: Int, inH: Int, inC: Int, outNames: Array<String>, outs: Array<FloatArray>): Int
 
-    private external fun ocrCtcNative(handle: Long, chw: FloatArray, w: Int, h: Int, pe: FloatArray, t: Int, idx: IntArray, logp: FloatArray): Int
+    private external fun ocrCtcNative(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        pe: FloatArray,
+        t: Int,
+        maxVocab: Int,
+        idx: IntArray,
+        logp: FloatArray,
+    ): Int
+
+    private external fun ocrCtcCollapsedNative(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        pe: FloatArray,
+        t: Int,
+        maxVocab: Int,
+        idx: IntArray,
+        logp: FloatArray,
+        emittedOnly: Boolean,
+    ): Int
+
+    private external fun ocrPpocrTop4Native(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        t: Int,
+        maxVocab: Int,
+        topIds: IntArray,
+        topProbs: FloatArray,
+    ): Int
+
+    private external fun detectRfdetr648Native(
+        handle: Long,
+        chw: FloatArray,
+        boxesOut: FloatArray,
+        logitsOut: FloatArray,
+    ): Int
+
+    /** 48px CTC OCR 時間步與詞彙寬上限（對應 ncnn_jni.cpp）。 */
+    const val OCR_MAX_TIME_STEPS = 2048
+    const val OCR_MAX_VOCAB = 65_536
+    const val PPOCR_TOP_K = 4
 
     /**
      * DBNet 偵測（矩形 resize_aspect 輸入，繞開正方形 832-992 crash 帶）：chw=[3,inH,inW] → db 填 [2*inW*inH]（raw logits 2ch 全解析）、
@@ -392,9 +502,22 @@ object NcnnBackend {
     }
 
     /** 去字 AOT：img=NCHW[3,s,s]（[-1,1] holes-zeroed）+ mask=[s*s] → out 填 [3*s*s]（[-1,1]）。回 0=OK。序列化（見 [ncnnLock]）。 */
-    fun inpaintAot(handle: Long, img: FloatArray, mask: FloatArray, s: Int, out: FloatArray): Int {
+    fun inpaintAot(handle: Long, img: FloatArray, mask: FloatArray, s: Int, out: FloatArray): Int =
+        inpaintAot(handle, img, mask, s, out, serialize = true)
+
+    /**
+     * [serialize]=false 时（仅 1 绪 Net、SimpleOMP 走 inline）不取全域 [ncnnLock]，避免在多页并发下阻塞其它页的检测。
+     */
+    fun inpaintAot(
+        handle: Long,
+        img: FloatArray,
+        mask: FloatArray,
+        s: Int,
+        out: FloatArray,
+        serialize: Boolean,
+    ): Int {
         EngineTrace.log("ncnn.inpaint.enter s=$s")
-        return forward(NcnnFlavor.DEFAULT) {
+        return forward(serialize = serialize, lowPriority = false, hook = null) {
             EngineTrace.log("ncnn.inpaint.call s=$s")
             val rc = inpaintAotNative(handle, img, mask, s, out)
             EngineTrace.log("ncnn.inpaint.exit rc=$rc")
@@ -434,8 +557,105 @@ object NcnnBackend {
      * 用 pthread_once）→ 多條 strip 可同時 forward，也不會與持鎖中的偵測/去字（走 task queue）互撞。這是 OCR 保住
      * 「8 行並發快 46%」的前提。非並發模式（num_threads>1）照舊序列化。
      */
-    fun ocrCtc(handle: Long, chw: FloatArray, w: Int, h: Int, pe: FloatArray, t: Int, idx: IntArray, logp: FloatArray, serialize: Boolean): Int =
-        forward(serialize, lowPriority = false, hook = null) { ocrCtcNative(handle, chw, w, h, pe, t, idx, logp) }
+    fun ocrCtc(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        pe: FloatArray,
+        t: Int,
+        maxVocab: Int,
+        idx: IntArray,
+        logp: FloatArray,
+        serialize: Boolean,
+    ): Int = ocrCtc(handle, chw, w, h, pe, t, maxVocab, idx, logp, serialize, emittedOnly = false)
+
+    fun ocrCtc(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        pe: FloatArray,
+        t: Int,
+        maxVocab: Int,
+        idx: IntArray,
+        logp: FloatArray,
+        serialize: Boolean,
+        emittedOnly: Boolean,
+    ): Int {
+        if (handle == 0L) return -1
+        if (w <= 0 || h <= 0 || t !in 1..OCR_MAX_TIME_STEPS || maxVocab !in 1..OCR_MAX_VOCAB) return -2
+        val area = w.toLong() * h
+        if (area > Int.MAX_VALUE / 3L ||
+            chw.size.toLong() < 3L * area ||
+            pe.size.toLong() < t.toLong() * 320L ||
+            idx.size < t ||
+            logp.size < t
+        ) {
+            return -2
+        }
+        return forward(serialize, lowPriority = false, hook = null) {
+            if (emittedOnly) {
+                ocrCtcCollapsedNative(handle, chw, w, h, pe, t, maxVocab, idx, logp, true)
+            } else {
+                ocrCtcNative(handle, chw, w, h, pe, t, maxVocab, idx, logp)
+            }
+        }
+    }
+
+    /**
+     * Aidoku V2 PP-OCRv6-Manga-Rec single-input top-4 CTC decode:
+     * feeds `in0=[3, h, w]` (`h=48`), extracts `out0=[t, D]` (`t = (w + 3) / 8`, `D = 19055`),
+     * and writes top-4 `(id, prob)` per timestep into [topIds] and [topProbs] (`length >= 4 * t`).
+     */
+    fun ocrPpocrTop4(
+        handle: Long,
+        chw: FloatArray,
+        w: Int,
+        h: Int,
+        t: Int,
+        maxVocab: Int,
+        topIds: IntArray,
+        topProbs: FloatArray,
+        serialize: Boolean,
+    ): Int {
+        if (handle == 0L) return -1
+        if (w <= 0 || h <= 0 || t !in 1..OCR_MAX_TIME_STEPS || maxVocab !in PPOCR_TOP_K..OCR_MAX_VOCAB) return -2
+        val area = w.toLong() * h
+        val ranked = t.toLong() * PPOCR_TOP_K
+        if (area > Int.MAX_VALUE / 3L ||
+            chw.size.toLong() < 3L * area ||
+            ranked > Int.MAX_VALUE ||
+            topIds.size.toLong() < ranked ||
+            topProbs.size.toLong() < ranked
+        ) {
+            return -2
+        }
+        return forward(serialize, lowPriority = false, hook = null) {
+            ocrPpocrTop4Native(handle, chw, w, h, t, maxVocab, topIds, topProbs)
+        }
+    }
+
+    /**
+     * Aidoku V2 Stage S1 Koharu RF-DETR 648 two-stage single-Net forward:
+     * `chw` = `[3, 648, 648]`, `boxesOut` = `[300 * 4]`, `logitsOut` = `[300 * 5]`. Returns `0` on success.
+     */
+    fun detectRfdetr648(
+        handle: Long,
+        chw: FloatArray,
+        boxesOut: FloatArray,
+        logitsOut: FloatArray,
+        flavor: NcnnFlavor = NcnnFlavor.DEFAULT,
+    ): Int {
+        if (handle == 0L) return -1
+        if (chw.size < 3 * 648 * 648 || boxesOut.size < 300 * 4 || logitsOut.size < 300 * 5) return -2
+        EngineTrace.log("ncnn.detectRfdetr648.enter")
+        return forward(flavor) {
+            val rc = detectRfdetr648Native(handle, chw, boxesOut, logitsOut)
+            EngineTrace.log("ncnn.detectRfdetr648.exit rc=$rc")
+            rc
+        }
+    }
     /** Diagnostic-only JNI; production ocrCtcNative remains unchanged. */
     private external fun ocrCtcTopKDiagnosticNative(
         handle: Long,

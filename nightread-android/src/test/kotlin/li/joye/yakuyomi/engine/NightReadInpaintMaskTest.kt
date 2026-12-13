@@ -167,7 +167,7 @@ class NightReadInpaintMaskTest {
         assertEquals(nw to nh, mapped.w to mapped.h)
         val line = TextLine(listOf(Pt(x0.toFloat(), y0.toFloat()), Pt(x1.toFloat(), y0.toFloat()),
             Pt(x1.toFloat(), y1.toFloat()), Pt(x0.toFloat(), y1.toFloat())), 1f)
-        val q = NightReadRenderer.scaleLines(listOf(line), nw.toFloat() / pw).single().quad
+        val q = NightReadRenderer.scaleLines(listOf(line), nw.toFloat() / pw, nh.toFloat() / ph).single().quad
         val b = bbox(mapped)
         val want = floatArrayOf(q[0].x, q[0].y, q[2].x, q[2].y)
         for (i in 0 until 4) {
@@ -182,6 +182,20 @@ class NightReadInpaintMaskTest {
         val b2 = bbox(m2)
         val want2 = intArrayOf(150, 1000, 450, 1300)
         for (i in 0 until 4) assertTrue("取整後 bbox ${b2.toList()}", abs(b2[i] - want2[i]) <= 1)
+    }
+
+    @Test
+    fun lineCoordinatesUseBothRoundedBudgetDimensions() {
+        for ((w, h) in listOf(250 to 18_000, 18_000 to 250, 250 to 300)) {
+            val (nw, nh) = NightReadRenderer.budgetSize(w, h) ?: (w to h)
+            val corner = Pt(w - 7f, h - 9f)
+            val lines = listOf(TextLine(List(4) { corner }, 1f))
+            val scaled = NightReadRenderer.scaleLines(lines, nw.toFloat() / w, nh.toFloat() / h)
+            val point = scaled.single().quad.first()
+            assertEquals((corner.x.toDouble() * nw / w).toFloat(), point.x, 0.002f)
+            assertEquals((corner.y.toDouble() * nh / h).toFloat(), point.y, 0.002f)
+            if (w == nw && h == nh) assertTrue(lines === scaled)
+        }
     }
 
     @Test

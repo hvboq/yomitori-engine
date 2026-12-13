@@ -214,6 +214,35 @@ class PageProgressTest {
         rejected { saved.copy(regions = listOf(region.copy(lines = listOf(outside)))).validateFor(1000, 1400) }
     }
 
+    @Test fun rotatedRegionsRequirePositiveBoxDimensionsWhileUnrotatedRetainFiniteValues() {
+        val saved = pendingProgress()
+        val region = saved.regions.single()
+        rejected { saved.copy(regions = listOf(region.copy(angle = 15f, boxW = 0f, boxH = 40f))).validateFor(1000, 1400) }
+        rejected { saved.copy(regions = listOf(region.copy(angle = -15f, boxW = 40f, boxH = 0f))).validateFor(1000, 1400) }
+        rejected { saved.copy(regions = listOf(region.copy(angle = 15f, boxW = -1f, boxH = 40f))).validateFor(1000, 1400) }
+        rejected { saved.copy(regions = listOf(region.copy(angle = -15f, boxW = 40f, boxH = -1f))).validateFor(1000, 1400) }
+        saved.copy(regions = listOf(region.copy(angle = 0f, boxW = 0f, boxH = 0f))).validateFor(1000, 1400)
+        saved.copy(regions = listOf(region.copy(angle = -0.0f, boxW = -4f, boxH = 25f))).validateFor(1000, 1400)
+    }
+
+    @Test fun rotatedAsymmetricEdgeGroupRejectsMovedCenterAndResizedBox() {
+        val first = TextLine(listOf(Pt(2f, 0f), Pt(62f, 6f), Pt(60f, 26f), Pt(0f, 20f)), 1f)
+        val second = TextLine(listOf(Pt(5f, 24f), Pt(45f, 28f), Pt(43f, 48f), Pt(3f, 44f)), 1f)
+        val group = Grouping.group(listOf(first, second)).single()
+        assertTrue(kotlin.math.abs(group.angle) >= 1f)
+        first.text = "first"
+        second.text = "second"
+        group.translatedText = "완료"
+        val progress = PageProgress.capture(
+            500, 500, listOf(group, region("")), listOf(RegionState.TRANSLATED, RegionState.OCR_PENDING),
+        )
+        val original = progress.regions.first()
+        for (changed in listOf(original.copy(cx = 350f), original.copy(cy = 350f),
+            original.copy(boxW = 350f), original.copy(boxH = 350f))) {
+            rejected { progress.copy(regions = listOf(changed, progress.regions.last())).toTextRegions() }
+        }
+    }
+
     private fun pendingProgress(): PageProgress = PageProgress.capture(
         1000, 1400, listOf(region("")), listOf(RegionState.OCR_PENDING),
     )
@@ -224,7 +253,7 @@ class PageProgressTest {
             TextLine(listOf(Pt(20f, y), Pt(180f, y), Pt(180f, y + 40f), Pt(20f, y + 40f)), 0.9f)
                 .apply { this.text = value; direction = "h" }
         },
-        direction = "h", angle = 5f, cx = 100f, cy = 60f, boxW = 160f, boxH = text.size * 45f,
+        direction = "h",
     )
 
     private fun rejected(block: () -> Unit) {

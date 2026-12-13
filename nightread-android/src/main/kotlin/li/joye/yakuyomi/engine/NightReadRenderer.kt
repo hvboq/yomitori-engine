@@ -352,7 +352,10 @@ object NightReadRenderer {
                     val detection = if (extraLines.isEmpty()) {
                         detected
                     } else {
-                        Detection(detected.lines + scaleLines(extraLines, work.width.toFloat() / page.width), detected.textMask)
+                        Detection(
+                            detected.lines + scaleLines(extraLines, work.width.toFloat() / page.width, work.height.toFloat() / page.height),
+                            detected.textMask,
+                        )
                     }
                     t = System.nanoTime()
                     val chars = segment(input)
@@ -628,9 +631,10 @@ object NightReadRenderer {
         return max(1, floor(w * s).toInt()) to max(1, floor(h * s).toInt())
     }
 
-    /** [extraLines]（頁座標）→ 工作圖座標：兩軸都乘 [s]（＝工作圖寬 ÷ 頁寬）；[s] ＝ 1 原樣回傳。 */
-    internal fun scaleLines(lines: List<TextLine>, s: Float): List<TextLine> =
-        if (s == 1f) lines else lines.map { l -> TextLine(l.quad.map { Pt(it.x * s, it.y * s) }, l.score) }
+    internal fun scaleLines(lines: List<TextLine>, scaleX: Float, scaleY: Float): List<TextLine> =
+        if (scaleX == 1f && scaleY == 1f) lines else lines.map { line ->
+            TextLine(line.quad.map { Pt(it.x * scaleX, it.y * scaleY) }, line.score)
+        }
 
     /**
      * 遮罩 [mw]×[mh] 蓋不蓋得住頁 [pw]×[ph]：尺寸可以不同（降採樣解碼的取整、或給原尺寸的遮罩），長寬比要一致——交叉乘積差

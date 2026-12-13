@@ -126,4 +126,53 @@ class OcrTerminalPunctuationTest {
         assertNull(OcrTerminalPunctuation.reconcile("はばぱ", "は"))
         assertNull(OcrTerminalPunctuation.reconcile("はばぱ", ""))
     }
+
+    @Test
+    fun combiningDakutenCannotBeReplacedWithFullStop() {
+        assertNull(OcrTerminalPunctuation.reconcile("\u304B\u3099", "\u304B"))
+    }
+
+    @Test
+    fun combiningHandakutenCannotBeReplacedWithFullStop() {
+        assertNull(OcrTerminalPunctuation.reconcile("\u306F\u309A", "\u306F"))
+    }
+
+    @Test
+    fun halfwidthDakutenCannotBeReplacedWithFullStop() {
+        assertNull(OcrTerminalPunctuation.reconcile("\uFF76\uFF9E", "\uFF76"))
+    }
+
+    @Test
+    fun halfwidthHandakutenCannotBeReplacedWithFullStop() {
+        assertNull(OcrTerminalPunctuation.reconcile("\uFF8A\uFF9F", "\uFF8A"))
+    }
+
+    @Test
+    fun completeVoicedBodiesKeepExistingTerminalCorrection() {
+        for (body in listOf("\u304B\u3099", "\u306F\u309A", "\uFF76\uFF9E", "\uFF8A\uFF9F")) {
+            assertEquals("$body\u3002", OcrTerminalPunctuation.reconcile(body, body))
+            assertEquals("$body\u3002", OcrTerminalPunctuation.reconcile("$body\u3002", body))
+            assertEquals("$body\u3002", OcrTerminalPunctuation.reconcile("$body\u3070", body))
+        }
+    }
+
+    @Test
+    fun bodyCannotEndInsideSupplementaryCodePoint() {
+        assertNull(OcrTerminalPunctuation.reconcile("A\uD83D\uDE00", "A\uD83D"))
+    }
+
+    @Test
+    fun variationSelectorAndEmojiModifierCannotBeReplacedWithFullStop() {
+        assertNull(OcrTerminalPunctuation.reconcile("\u4E00\uFE00", "\u4E00"))
+        assertNull(OcrTerminalPunctuation.reconcile("\uD83D\uDC4D\uD83C\uDFFB", "\uD83D\uDC4D"))
+    }
+
+    @Test
+    fun completeSupplementaryAndExtendedBodiesKeepExistingTerminalCorrection() {
+        for (body in listOf("A\uD83D\uDE00", "\u4E00\uFE00", "\uD83D\uDC4D\uD83C\uDFFB")) {
+            assertEquals("$body\u3002", OcrTerminalPunctuation.reconcile(body, body))
+            assertEquals("$body\u3002", OcrTerminalPunctuation.reconcile("$body\u3002", body))
+            assertEquals("$body\u3002", OcrTerminalPunctuation.reconcile("$body\u3070", body))
+        }
+    }
 }

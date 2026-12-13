@@ -78,7 +78,12 @@ data class NcnnLoadReport(
     val winogradDisabled: Boolean,
     val loaded: Boolean,
     val snapshots: List<NcnnLoadSnapshot>,
-)
+) {
+    companion object {
+        /** Sentinel reported for [modelResult] when `load_param` failed and `load_model` was skipped. */
+        const val MODEL_RESULT_SKIPPED = Int.MIN_VALUE
+    }
+}
 
 @NcnnLoadDiagnosticApi
 data class NcnnReleaseReport(
@@ -205,13 +210,17 @@ internal object NcnnLoadDiagnosticCodec {
         require(loaded == hasHandle && loaded == (paramResult == 0 && modelResult == 0)) {
             "Load result and diagnostic ownership disagree"
         }
-        val stages = listOf(
-            NcnnLoadStage.BEFORE_NEW_NET,
-            NcnnLoadStage.AFTER_NEW_NET,
-            NcnnLoadStage.AFTER_CONFIG,
-            NcnnLoadStage.AFTER_LOAD_PARAM,
-            NcnnLoadStage.AFTER_LOAD_MODEL,
-        ) + if (loaded) emptyList() else listOf(NcnnLoadStage.AFTER_FAILED_DELETE)
+        require(paramResult == 0 || modelResult == NcnnLoadReport.MODEL_RESULT_SKIPPED) {
+            "Failed load_param must skip load_model"
+        }
+        val stages = buildList {
+            add(NcnnLoadStage.BEFORE_NEW_NET)
+            add(NcnnLoadStage.AFTER_NEW_NET)
+            add(NcnnLoadStage.AFTER_CONFIG)
+            add(NcnnLoadStage.AFTER_LOAD_PARAM)
+            if (paramResult == 0) add(NcnnLoadStage.AFTER_LOAD_MODEL)
+            if (!loaded) add(NcnnLoadStage.AFTER_FAILED_DELETE)
+        }
         require(raw[5] == stages.size.toLong() && raw[9] == 0L) { "Invalid load diagnostic header" }
         val snapshots = snapshots(raw, LOAD_HEADER_LONGS, stages)
         return NcnnLoadReport(

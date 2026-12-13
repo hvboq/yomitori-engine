@@ -9,13 +9,17 @@ CLAUDE.md
 .claude/settings.local.json
 
 # --- 機密 / BYOK（API key 一律不入庫）---
+.signing/
+.env
+.env.*
 local.properties
 keystore.properties
 secrets.properties
 api-keys.properties
 *.jks
 *.keystore
-!debug.keystore
+*.p12
+*.pfx
 
 # --- Gradle ---
 .gradle/
@@ -54,6 +58,8 @@ proguard/
 # 若想把 M0 的 detector ONNX 一起入庫，註解掉下面這行
 *.onnx
 *.onnx.data
+*.ncnn.bin
+*.ncnn.param
 
 # --- 字型（大型二進位；OFL/Apache 可散布，但比照模型不入庫，dev 端本機 bundle，BYOF）---
 *.ttc

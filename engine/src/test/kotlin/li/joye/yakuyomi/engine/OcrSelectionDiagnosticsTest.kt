@@ -141,4 +141,194 @@ class OcrSelectionDiagnosticsTest {
         assertNotNull(end.accepted)
         assertEquals(false, end.intentionallyKept)
     }
+
+    @Test fun axisAwareAttemptRecordsReasonPadBicubicAndResetsPerAttemptState() {
+        val diagnostics = OcrSelectionDiagnostics()
+        val call = diagnostics.beginCall()
+        val trace = checkNotNull(call.line(0))
+        trace.startAttempt(4, true)
+        assertEquals(OcrSelectionDiagnostics.InferRole.PRIMARY, trace.contextRole(32))
+        trace.stemEvaluated(true)
+        assertEquals(1, trace.contextCalls)
+        assertEquals(OcrSelectionDiagnostics.StemEvaluation.PRESENT, trace.stemEvaluation)
+
+        trace.startAxisAwareAttempt(14)
+        assertEquals(1, trace.attemptIndex)
+        assertEquals(0, trace.contextCalls)
+        assertNull(trace.firstMargin)
+        assertEquals(OcrSelectionDiagnostics.StemEvaluation.NOT_EVALUATED, trace.stemEvaluation)
+        call.finish(null)
+
+        val axisStart = diagnostics.snapshot().events
+            .filter { it.type == EventType.ATTEMPT_START }
+            .last()
+        assertEquals(1, axisStart.attemptIndex)
+        assertEquals("axis-aware-crop", axisStart.reason)
+        assertEquals(14, axisStart.stripPad)
+        assertEquals(true, axisStart.bicubic)
+    }
+
+    @Test fun orthogonalAttemptRecordsReasonPadBicubicAndResetsPerAttemptState() {
+        val diagnostics = OcrSelectionDiagnostics()
+        val call = diagnostics.beginCall()
+        val trace = checkNotNull(call.line(0))
+        trace.startAttempt(4, true)
+        assertEquals(OcrSelectionDiagnostics.InferRole.PRIMARY, trace.contextRole(32))
+        trace.stemEvaluated(true)
+        assertEquals(1, trace.contextCalls)
+        assertEquals(OcrSelectionDiagnostics.StemEvaluation.PRESENT, trace.stemEvaluation)
+
+        trace.startOrthogonalAttempt(4)
+        assertEquals(1, trace.attemptIndex)
+        assertEquals(0, trace.contextCalls)
+        assertNull(trace.firstMargin)
+        assertEquals(OcrSelectionDiagnostics.StemEvaluation.NOT_EVALUATED, trace.stemEvaluation)
+        call.finish(null)
+
+        val orthoStart = diagnostics.snapshot().events
+            .filter { it.type == EventType.ATTEMPT_START }
+            .last()
+        assertEquals(1, orthoStart.attemptIndex)
+        assertEquals("orthogonal-orientation", orthoStart.reason)
+        assertEquals(4, orthoStart.stripPad)
+        assertEquals(true, orthoStart.bicubic)
+    }
+
+    @Test fun ordinaryConstructorsPreserveTheirJvmSignaturesAndDoNotInspectInputGeometry() {
+        assertNotNull(OcrSelectionDiagnostics::class.java.getConstructor())
+        assertNotNull(OcrSelectionDiagnostics::class.java.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType))
+        val unreadableQuad = unreadableQuad { error("Geometry is not enabled") }
+        for (diagnostics in listOf(OcrSelectionDiagnostics(), OcrSelectionDiagnostics(1, 8), OcrSelectionDiagnostics(1, 8, false))) {
+            val call = diagnostics.beginCall()
+            val trace = checkNotNull(call.line(0))
+            trace.captureInputGeometry(unreadableQuad, 0.5f)
+            trace.record { trace.event(EventType.LINE_END, direction = "v") }
+            call.finish(null)
+            val snapshot = diagnostics.snapshot()
+            assertFalse(snapshot.truncated)
+            assertTrue(snapshot.events.all { it.inputGeometry == null })
+        }
+    }
+
+    @Test fun explicitInputGeometryPreservesOriginalPointOrderRawBitsAndFinalDirection() {
+        val score = Float.fromBits(0x3f000001)
+        val quad = mutableListOf(Pt(-0.0f, 9f), Pt(3f, 7f), Pt(1f, 2f), Pt(8f, Float.fromBits(0x7fc0002a)))
+        val expectedBits = listOf(
+            Int.MIN_VALUE, 9f.toRawBits(), 3f.toRawBits(), 7f.toRawBits(),
+            1f.toRawBits(), 2f.toRawBits(), 8f.toRawBits(), 0x7fc0002a,
+        )
+        val diagnostics = OcrSelectionDiagnostics(1, 16, captureInputGeometry = true)
+        val call = diagnostics.beginCall()
+        val trace = checkNotNull(call.line(0))
+        trace.captureInputGeometry(quad, score)
+        quad[0] = Pt(100f, 100f)
+        trace.startAttempt(4, true)
+        trace.record { trace.event(EventType.LINE_END, direction = "v", accepted = false) }
+        call.finish(null)
+        val snapshot = diagnostics.snapshot()
+        assertFalse(snapshot.truncated)
+        val end = snapshot.events.single { it.type == EventType.LINE_END }
+        val geometry = checkNotNull(end.inputGeometry)
+        assertEquals(expectedBits, geometry.orderedQuadFloatBits)
+        assertEquals(score.toRawBits(), geometry.detectorScoreBits)
+        assertEquals("v", end.direction)
+        assertTrue(snapshot.events.filter { it.type != EventType.LINE_END }.all { it.inputGeometry == null })
+        try {
+            (geometry.orderedQuadFloatBits as MutableList<Int>)[0] = 0
+            fail("Published input geometry must be immutable")
+        } catch (_: UnsupportedOperationException) {
+            assertEquals(expectedBits, checkNotNull(diagnostics.snapshot().events.single { it.type == EventType.LINE_END }.inputGeometry).orderedQuadFloatBits)
+        }
+    }
+
+    @Test fun inputGeometryDefensivelyCopiesExactlyEightCoordinateBits() {
+        val source = MutableList(8) { it }
+        val geometry = OcrSelectionDiagnostics.InputGeometry(source, -1)
+        source[0] = 999
+        assertEquals((0..7).toList(), geometry.orderedQuadFloatBits)
+        assertEquals(-1, geometry.detectorScoreBits)
+        for (size in listOf(0, 7, 9)) {
+            try {
+                OcrSelectionDiagnostics.InputGeometry(List(size) { it }, 0)
+                fail("Input geometry must have exactly four ordered points")
+            } catch (_: IllegalArgumentException) {
+                // Fixed shape also bounds a geometry payload independently of the caller's list.
+            }
+        }
+    }
+
+    @Test fun geometryDoesNotAddEventsOrChangeExistingScalarFields() {
+        fun collect(withGeometry: Boolean): OcrSelectionDiagnostics.Snapshot {
+            val diagnostics = OcrSelectionDiagnostics(1, 16, captureInputGeometry = withGeometry)
+            val call = diagnostics.beginCall()
+            val trace = checkNotNull(call.line(5))
+            trace.captureInputGeometry(listOf(Pt(4f, 2f), Pt(7f, 3f), Pt(8f, 9f), Pt(1f, 6f)), 0.75f)
+            trace.startAttempt(4, true)
+            trace.nativeStarted()
+            trace.nativeCompleted()
+            trace.record { trace.event(EventType.INFER, text = "same", probabilityBits = 0.7f.toRawBits()) }
+            trace.record { trace.event(EventType.LINE_END, text = "same", accepted = true, direction = "h") }
+            call.finish(null)
+            return diagnostics.snapshot()
+        }
+        val ordinary = collect(false)
+        val geometry = collect(true)
+        assertEquals(ordinary.copy(events = emptyList()), geometry.copy(events = emptyList()))
+        assertEquals(ordinary.events, geometry.events.map { it.copy(inputGeometry = null) })
+        assertNotNull(geometry.events.single { it.type == EventType.LINE_END }.inputGeometry)
+    }
+
+    @Test fun inputGeometryHonorsLineAndEventAdmissionBeforeReadingCoordinates() {
+        val unreadableQuad = unreadableQuad { error("A full collector must not read geometry") }
+        val diagnostics = OcrSelectionDiagnostics(1, 1, captureInputGeometry = true)
+        val call = diagnostics.beginCall()
+        val trace = checkNotNull(call.line(0))
+        assertNull(call.line(1))
+        trace.captureInputGeometry(unreadableQuad, 0.5f)
+        trace.record { trace.event(EventType.LINE_END) }
+        call.finish(null)
+        val snapshot = diagnostics.snapshot()
+        assertEquals(1L, snapshot.recordedLines)
+        assertEquals(1L, snapshot.droppedLines)
+        assertEquals(2L, snapshot.droppedEvents)
+        assertEquals(0L, snapshot.recordingFailureCount)
+        assertEquals(1, snapshot.events.size)
+        assertTrue(snapshot.truncated)
+    }
+
+    @Test fun invalidInputGeometryDisablesRecordingWithoutTurningItIntoAnOcrFailure() {
+        val diagnostics = OcrSelectionDiagnostics(1, 8, captureInputGeometry = true)
+        val call = diagnostics.beginCall()
+        val trace = checkNotNull(call.line(0))
+        trace.captureInputGeometry(listOf(Pt(0f, 0f)), 0.5f)
+        var laterReads = 0
+        trace.captureInputGeometry(unreadableQuad { laterReads++; error("Already disabled") }, 0.5f)
+        trace.record { trace.event(EventType.LINE_END) }
+        call.finish(null)
+        val snapshot = diagnostics.snapshot()
+        assertEquals(0, laterReads)
+        assertEquals(1L, snapshot.recordingFailureCount)
+        assertEquals(2L, snapshot.droppedEvents)
+        assertTrue(snapshot.truncated)
+    }
+
+    @Test fun inputGeometryCapturePreservesCancellationAndFatalErrors() {
+        for (failure in listOf(CancellationException("cancel"), AssertionError("fatal"))) {
+            val diagnostics = OcrSelectionDiagnostics(1, 8, captureInputGeometry = true)
+            val trace = checkNotNull(diagnostics.beginCall().line(0))
+            var caught: Throwable? = null
+            try {
+                trace.captureInputGeometry(unreadableQuad { throw failure }, 0.5f)
+            } catch (error: Throwable) {
+                caught = error
+            }
+            assertSame(failure, caught)
+            assertEquals(0L, diagnostics.snapshot().recordingFailureCount)
+        }
+    }
+
+    private fun unreadableQuad(onRead: () -> Nothing): List<Pt> = object : AbstractList<Pt>() {
+        override val size: Int get() = onRead()
+        override fun get(index: Int): Pt = onRead()
+    }
 }

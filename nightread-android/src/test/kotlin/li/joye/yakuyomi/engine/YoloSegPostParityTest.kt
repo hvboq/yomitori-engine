@@ -76,4 +76,32 @@ class YoloSegPostParityTest {
         assertTrue("聯集遮罩 IoU $iou 太低", iou >= 0.999)
         assertTrue("不同像素 $diff 太多", diff <= w * h / 1000)
     }
+
+    @Test
+    fun extremeAspectRatiosClampDimensionsAndProduceValidMask() {
+        val outs = YoloSegPost.allocOutputs()
+        val o0 = outs[0]
+        val o1 = outs[1]
+        val n = YoloSegPost.ANCHORS
+        // Inject one above-threshold character detection covering the letterboxed center so unionMask resamples.
+        o0[0] = YoloSegPost.SIZE / 2f
+        o0[n] = YoloSegPost.SIZE / 2f
+        o0[2 * n] = YoloSegPost.SIZE.toFloat()
+        o0[3 * n] = YoloSegPost.SIZE.toFloat()
+        o0[(4 + YoloSegPost.CHAR_CLASS) * n] = 0.9f
+        o0[(4 + YoloSegPost.NC) * n] = 2.0f
+        o1.fill(1.0f, 0, YoloSegPost.MW * YoloSegPost.MW)
+
+        for ((w, h) in listOf(1 to 2000, 2000 to 1, 24 to 50000, 50000 to 24)) {
+            val pixels = IntArray(w * h) { 0xFF808080.toInt() }
+            val pre = YoloSegPost.preprocess(pixels, w, h)
+            assertTrue("nw must be >= 1 for ${w}x$h, got ${pre.nw}", pre.nw >= 1)
+            assertTrue("nh must be >= 1 for ${w}x$h, got ${pre.nh}", pre.nh >= 1)
+            assertTrue("preprocess output must be finite for ${w}x$h", pre.chw.all { it.isFinite() })
+
+            val mask = YoloSegPost.unionMask(o0, o1, pre, w, h)
+            assertEquals("mask length for ${w}x$h", w * h, mask.size)
+            assertTrue("injected detection should activate mask pixels for ${w}x$h", mask.any { it })
+        }
+    }
 }

@@ -8,6 +8,7 @@ import org.junit.Test
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -180,7 +181,9 @@ class NcnnForwardHookTest {
                         }
                         translation = t
                         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                        while (t.state != Thread.State.BLOCKED) {
+                        while ((t.state != Thread.State.BLOCKED && t.state != Thread.State.WAITING) ||
+                            !NcnnBackend.hasQueuedNcnnLockThread(t)
+                        ) {
                             if (System.nanoTime() > deadline) fail("翻譯沒卡在鎖外：${t.state}")
                             Thread.sleep(1)
                         }
@@ -227,5 +230,136 @@ class NcnnForwardHookTest {
         assertTrue(NcnnBackend.forward(serialize = true, lowPriority = false, hook = null) { NcnnBackend.holdsNcnnLock() })
         // 夜讀但沒帶掛鉤：同樣持鎖跑
         assertTrue(NcnnBackend.forward(serialize = true, lowPriority = true, hook = null) { NcnnBackend.holdsNcnnLock() })
+    }
+
+    @Test
+    fun nightThreadBlockedBehindAnotherNightThreadPollsAbortAndYieldsWithinPollWindow() {
+        val t1Inside = CountDownLatch(1)
+        val t1Release = CountDownLatch(1)
+        val t2Entered = CountDownLatch(1)
+        val abortFlag = AtomicBoolean(false)
+        val enteredCount = AtomicInteger()
+        val exitedCount = AtomicInteger()
+        val t2Forwards = AtomicInteger()
+
+        val hook = object : NcnnLowPriorityHook {
+            override fun shouldAbort(): Boolean = abortFlag.get()
+            override fun <T> aroundLockedForward(block: () -> T): T {
+                enteredCount.incrementAndGet()
+                t2Entered.countDown()
+                try {
+                    return block()
+                } finally {
+                    exitedCount.incrementAndGet()
+                }
+            }
+        }
+
+        val t1 = thread(name = "night-holder") {
+            NcnnBackend.forward(serialize = true, lowPriority = true, hook = null) {
+                t1Inside.countDown()
+                t1Release.await(10, TimeUnit.SECONDS)
+            }
+        }
+        assertTrue("第一個夜讀沒拿到鎖", t1Inside.await(5, TimeUnit.SECONDS))
+
+        var t2Failure: Throwable? = null
+        val t2 = thread(name = "night-waiter") {
+            try {
+                NcnnBackend.forward(serialize = true, lowPriority = true, hook = hook) {
+                    t2Forwards.incrementAndGet()
+                }
+            } catch (t: Throwable) {
+                t2Failure = t
+            }
+        }
+
+        try {
+            assertTrue("第二個夜讀沒進掛鉤", t2Entered.await(5, TimeUnit.SECONDS))
+            val startedNs = System.nanoTime()
+            abortFlag.set(true)
+            t2.join(2_000)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+
+            assertFalse("第二個夜讀在第一個夜讀持鎖期間未中止", t2.isAlive)
+            assertTrue("第一個夜讀應仍在持鎖", t1.isAlive)
+            assertTrue("應在輪詢視窗內中止（實際 ${elapsedMs}ms）", elapsedMs < 500L)
+            assertTrue("應拋 NcnnForwardAbortedException，拿到 $t2Failure", t2Failure is NcnnForwardAbortedException)
+            assertEquals(0, t2Forwards.get())
+            assertTrue("至少進過一次掛鉤", enteredCount.get() >= 1)
+            assertEquals("進出掛鉤次數必須平衡", enteredCount.get(), exitedCount.get())
+        } finally {
+            t1Release.countDown()
+            t1.join(5_000)
+            t2.join(5_000)
+        }
+        assertFalse(NcnnBackend.holdsNcnnLock())
+    }
+
+    @Test
+    fun translationWinsFairLockAheadOfWaitingNightRead() {
+        val t1Inside = CountDownLatch(1)
+        val t1Release = CountDownLatch(1)
+        val t2Entered = CountDownLatch(1)
+        val order: MutableList<String> = Collections.synchronizedList(ArrayList())
+
+        val hook = object : NcnnLowPriorityHook {
+            override fun shouldAbort(): Boolean = false
+            override fun <T> aroundLockedForward(block: () -> T): T {
+                t2Entered.countDown()
+                return block()
+            }
+        }
+
+        val t1 = thread(name = "night-holder") {
+            NcnnBackend.forward(serialize = true, lowPriority = true, hook = null) {
+                t1Inside.countDown()
+                t1Release.await(10, TimeUnit.SECONDS)
+            }
+        }
+        assertTrue("第一個夜讀沒拿到鎖", t1Inside.await(5, TimeUnit.SECONDS))
+
+        var t2Failure: Throwable? = null
+        val t2 = thread(name = "night-waiter") {
+            try {
+                NcnnBackend.forward(serialize = true, lowPriority = true, hook = hook) {
+                    order += "night2"
+                }
+            } catch (t: Throwable) {
+                t2Failure = t
+            }
+        }
+        assertTrue("第二個夜讀沒進掛鉤", t2Entered.await(5, TimeUnit.SECONDS))
+
+        var t3Failure: Throwable? = null
+        val t3 = thread(name = "translation-waiter") {
+            try {
+                NcnnBackend.forward(serialize = true, lowPriority = false, hook = null) {
+                    order += "translation"
+                }
+            } catch (t: Throwable) {
+                t3Failure = t
+            }
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while ((t3.state != Thread.State.BLOCKED && t3.state != Thread.State.WAITING) ||
+            !NcnnBackend.hasQueuedNcnnLockThread(t3)
+        ) {
+            if (System.nanoTime() > deadline) {
+                t1Release.countDown()
+                fail("翻譯沒排進公平鎖佇列：${t3.state}")
+            }
+            Thread.sleep(1)
+        }
+
+        t1Release.countDown()
+        t1.join(5_000)
+        t3.join(5_000)
+        t2.join(5_000)
+
+        assertEquals(null, t3Failure)
+        assertEquals(null, t2Failure)
+        assertEquals(listOf("translation", "night2"), order)
+        assertFalse(NcnnBackend.holdsNcnnLock())
     }
 }

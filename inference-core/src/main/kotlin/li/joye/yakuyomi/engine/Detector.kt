@@ -2,7 +2,11 @@ package li.joye.yakuyomi.engine
 
 import android.graphics.Bitmap
 import android.util.Log
+import java.io.File
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.withLock
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -18,20 +22,39 @@ class Detector(
     modelPath: String,
     private val cfg: DetectorConfig = DetectorConfig(),
     /** Net 的建法與推論路徑；翻譯用預設，夜讀依是否讓路選 [NcnnFlavor.NIGHT_LOCKED]／[NcnnFlavor.NIGHT_FREE]。 */
-    private val flavor: NcnnFlavor = NcnnFlavor.DEFAULT,
+    flavor: NcnnFlavor = NcnnFlavor.DEFAULT,
 ) : AutoCloseable {
 
+    // The default multi-threaded Net can produce different out1 masks for identical input on ARM64.
+    private val flavor = if (flavor.numThreads > 0) flavor else flavor.copy(numThreads = 1)
+
+    @Volatile
     private var ncnnHandle: Long = 0L
+    private val handleLock = ReentrantReadWriteLock()
+    private val dualOutputLegacyDbnet: Boolean
     /** 實際生效的後端；無 adb 時由呼叫端寫進 log/圖確認。 */
     val ep: String = "NCNN-CPU"
 
     init {
         check(modelPath.endsWith(".param")) { "偵測需 NCNN `.param` 模型：$modelPath" }
         check(NcnnBackend.available) { "NCNN 原生庫未載入，無法偵測" }
+        dualOutputLegacyDbnet = hasOut1Blob(modelPath)
         val bin = modelPath.removeSuffix(".param") + ".bin"
-        ncnnHandle = NcnnBackend.createNet(modelPath, bin, flavor)
+        ncnnHandle = NcnnBackend.createNet(modelPath, bin, this.flavor)
         check(ncnnHandle != 0L) { "NCNN 偵測模型載入失敗：$modelPath" }
-        Log.i(TAG, "NCNN detector loaded $modelPath $flavor")
+        Log.i(TAG, "NCNN detector loaded $modelPath (legacyDual=$dualOutputLegacyDbnet) ${this.flavor}")
+    }
+
+    /** Read only while the caller owns an idle lifetime lease; never resolves or reloads a model. */
+    @EngineRuntimeDiagnosticsApi
+    fun runtimeDiagnostics(): DetectorRuntimeSnapshot = handleLock.readLock().withLock {
+        DetectorRuntimeSnapshot(
+            configuration = cfg.configurationDiagnostics(),
+            requestedThreads = detectorRuntimeThreadRequest(flavor),
+            serializeInference = flavor.serialize,
+            lowPriority = flavor.lowPriority,
+            net = observeRuntimeNet(ncnnHandle),
+        )
     }
 
     /**
@@ -40,31 +63,29 @@ class Detector(
      */
     fun detect(page: Bitmap): Detection = AnalysisRgb.acquire(page).use(::detectAnalysis)
 
+    @InternalEngineApi
+    fun isLegacyDualOutput(): Boolean = dualOutputLegacyDbnet
+
     /** Borrow one page-owned RGB view; the caller keeps it alive through this synchronous call. */
     fun detectAnalysis(input: AnalysisRgb): Detection {
+        if (!dualOutputLegacyDbnet) {
+            return detectPpocrAnalysis(input)
+        }
         val page = input.bitmap
         val pre = ImageOps.detectorChwDbnet(input, cfg.dbnetInputSize, cfg.detectUnsharp)
         val inW = pre.w
         val inH = pre.h
         val area = inW * inH
-        val db = FloatArray(2 * area)
+        val db = FloatArray(area)
         // ★ mask 尺寸半/全解析平台不定（x86 半解析 inW/2×inH/2、arm64 實測全解析 inW×inH）→ 緩衝配全解析上限、實際尺寸由 rc 回。
         val mask = FloatArray(area)
-        val rc = NcnnBackend.detectDbnet(ncnnHandle, pre.chw, inW, inH, db, mask, flavor)
-        check(rc > 0) {
-            if (rc < 0) {
-                "DBNet 尺寸越界：實際 db.w=${(-rc) / 1000} mask.w=${(-rc) % 1000}（緩衝 db=2×${inW}×$inH、mask≤${inW}×$inH）"
-            } else {
-                "NCNN DBNet forward 空輸出/失敗 rc=$rc"
-            }
-        }
+        val rc = forward(pre.chw, inW, inH, db, mask)
         val mw = rc / 10000 // JNI 回 mask.w*10000+mask.h（實際 mask 尺寸，不假設半/全解析）
         val mh = rc % 10000
         // db ch0 = raw logits → sigmoid → prob（ctd 的 out0 已 sigmoid、DBNet 沒有）；網格＝矩形 inW×inH
-        val prob = FloatArray(area)
-        for (i in 0 until area) prob[i] = 1f / (1f + exp(-db[i]))
+        sigmoidForThreshold(db, db, area, cfg.dbBinThreshold)
         val lines = linesFromProbMap(
-            cfg, prob, inW, inH, pre.ratio, page.width, page.height,
+            cfg, db, inW, inH, pre.ratio, page.width, page.height,
             cfg.dbBinThreshold, cfg.dbBoxThreshold, cfg.dbUnclipRatio,
         )
         // mask（已 sigmoid）→ 原圖尺寸筆畫遮罩。mask 空間 ratio = pre.ratio × mw/inW（半解析=ratio/2、全解析=ratio，動態）。
@@ -73,19 +94,107 @@ class Detector(
         return Detection(lines, textMask)
     }
 
+    /** Borrow one page-owned RGB view and decode only text lines when S6 supplies the removal mask. */
+    @InternalEngineApi
+    fun detectLinesOnlyAnalysis(input: AnalysisRgb): List<TextLine> {
+        if (dualOutputLegacyDbnet) {
+            return detectAnalysis(input).let { det ->
+                det.textMask.recycle()
+                det.lines
+            }
+        }
+        val page = input.bitmap
+        val pre = ImageOps.detectorChwPpocrv6(input, cfg.dbnetInputSize, cfg.detectUnsharp)
+        val probCanvas = FloatArray(pre.canvasW * pre.canvasH)
+        forwardPpocr(pre.chw, pre.canvasW, pre.canvasH, probCanvas)
+        val lines = AidokuDbPostprocessor.decode(
+            prob = probCanvas,
+            mapWidth = pre.resizedW,
+            mapHeight = pre.resizedH,
+            mapStride = pre.canvasW,
+            sourceWidth = page.width,
+            sourceHeight = page.height,
+            threshold = cfg.dbBinThreshold.toDouble(),
+            boxThreshold = cfg.dbBoxThreshold.toDouble(),
+            unclipRatio = cfg.dbUnclipRatio.toDouble(),
+            minBoxSide = cfg.minSide.toDouble(),
+        )
+        Log.i(TAG, "PP-OCRv6-Manga 偵測到 ${lines.size} 行（lines-only, canvas ${pre.canvasW}x${pre.canvasH} map ${pre.resizedW}x${pre.resizedH}）")
+        return lines
+    }
+
+    private fun detectPpocrAnalysis(input: AnalysisRgb): Detection {
+        val page = input.bitmap
+        val pre = ImageOps.detectorChwPpocrv6(input, cfg.dbnetInputSize, cfg.detectUnsharp)
+        val probCanvas = FloatArray(pre.canvasW * pre.canvasH)
+        forwardPpocr(pre.chw, pre.canvasW, pre.canvasH, probCanvas)
+        val lines = AidokuDbPostprocessor.decode(
+            prob = probCanvas,
+            mapWidth = pre.resizedW,
+            mapHeight = pre.resizedH,
+            mapStride = pre.canvasW,
+            sourceWidth = page.width,
+            sourceHeight = page.height,
+            threshold = cfg.dbBinThreshold.toDouble(),
+            boxThreshold = cfg.dbBoxThreshold.toDouble(),
+            unclipRatio = cfg.dbUnclipRatio.toDouble(),
+            minBoxSide = cfg.minSide.toDouble(),
+        )
+        val textMask = probWindowToMask(
+            cfg = cfg,
+            prob = probCanvas,
+            stride = pre.canvasW,
+            windowW = pre.resizedW,
+            windowH = pre.resizedH,
+            origW = page.width,
+            origH = page.height,
+        )
+        Log.i(TAG, "PP-OCRv6-Manga 偵測到 ${lines.size} 行（canvas ${pre.canvasW}x${pre.canvasH} map ${pre.resizedW}x${pre.resizedH}）")
+        return Detection(lines, textMask)
+    }
+
+    private fun forwardPpocr(chw: FloatArray, inW: Int, inH: Int, probOut: FloatArray) {
+        val rc = handleLock.readLock().withLock {
+            check(ncnnHandle != 0L) { "NCNN detector handle is closed" }
+            NcnnBackend.extract(ncnnHandle, chw, inW, inH, 3, PPOCR_OUT_NAMES, arrayOf(probOut), flavor)
+        }
+        check(rc == 0) { formatForwardFailure(rc, inW, inH) }
+    }
+
+    /** Keep page inference and warm-up on the same Net, forward gate and native I/O checks. */
+    private fun forward(
+        chw: FloatArray,
+        inW: Int,
+        inH: Int,
+        db: FloatArray,
+        mask: FloatArray,
+    ): Int {
+        val rc = handleLock.readLock().withLock {
+            NcnnBackend.detectDbnet(ncnnHandle, chw, inW, inH, db, mask, flavor)
+        }
+        check(rc > 0) { formatForwardFailure(rc, inW, inH) }
+        return rc
+    }
+
     /**
-     * 暖機：對空白小圖跑一次偵測，讓 NCNN 偵測 session 的首次 lazy 初始化在單緒完成。
-     * 併發翻多頁前先呼叫一次（見 fork TranslationEngineService），避免多頁同時打進未初始化的 session → 原生 crash。
+     * Warm the existing Net once on the smallest valid detector canvas (`64x64` for PP-OCRv6 stride-32,
+     * `256x256` for legacy DBNet).
      */
     fun warmUp() {
-        val blank = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
-        try {
-            detect(blank).textMask.recycle()
-        } catch (t: Throwable) {
-            Log.w(TAG, "偵測暖機失敗：${t.message}")
-        } finally {
-            blank.recycle()
+        if (!dualOutputLegacyDbnet) {
+            val side = PPOCR_WARM_UP_INPUT_SIZE
+            val area = side * side
+            val whiteChw = FloatArray(3 * area)
+            whiteChw.fill((1f - 0.485f) / 0.229f, 0, area)
+            whiteChw.fill((1f - 0.456f) / 0.224f, area, 2 * area)
+            whiteChw.fill((1f - 0.406f) / 0.225f, 2 * area, 3 * area)
+            forwardPpocr(whiteChw, side, side, FloatArray(area))
+            return
         }
+        val side = WARM_UP_INPUT_SIZE
+        val area = side * side
+        // The former transparent blank is analyzed over white: RGB255 / 127.5 - 1 == +1.
+        forward(FloatArray(3 * area) { 1f }, side, side, FloatArray(area), FloatArray(area))
     }
 
     /**
@@ -95,16 +204,110 @@ class Detector(
      */
 
     override fun close() {
-        if (ncnnHandle != 0L) {
-            NcnnBackend.releaseNet(ncnnHandle)
+        handleLock.writeLock().withLock {
+            val h = ncnnHandle
+            if (h == 0L) return
             ncnnHandle = 0L
+            NcnnBackend.releaseNet(h)
         }
     }
 
     companion object {
         private const val TAG = "Detector"
+        private const val WARM_UP_INPUT_SIZE = 256
+        private const val PPOCR_WARM_UP_INPUT_SIZE = 64
         private const val MASK_ON = 0xFFFFFFFF.toInt()
         private const val MASK_OFF = 0xFF000000.toInt()
+        private val PPOCR_OUT_NAMES = arrayOf("out0")
+
+        internal fun hasOut1Blob(paramPath: String): Boolean = runCatching {
+            File(paramPath).useLines { lines ->
+                lines.drop(2).any { line ->
+                    val tokens = line.trim().split(Regex("\\s+"))
+                    tokens.size > 4 && "out1" in tokens.subList(4, tokens.size)
+                }
+            }
+        }.getOrDefault(false)
+
+        private fun probWindowToMask(
+            cfg: DetectorConfig,
+            prob: FloatArray,
+            stride: Int,
+            windowW: Int,
+            windowH: Int,
+            origW: Int,
+            origH: Int,
+        ): Bitmap {
+            val nw = windowW.coerceAtLeast(1)
+            val nh = windowH.coerceAtLeast(1)
+            val th = (cfg.segThreshold * 255f).toInt()
+            val gray = IntArray(nw * nh)
+            if (nw == origW && nh == origH) {
+                for (y in 0 until nh) {
+                    val srow = y * stride
+                    val drow = y * nw
+                    for (x in 0 until nw) {
+                        val sample = prob[srow + x]
+                        val v = if (sample.isFinite()) (sample * 255f).toInt().coerceIn(0, 255) else 0
+                        gray[drow + x] = if (v > th) MASK_ON else MASK_OFF
+                    }
+                }
+                return Bitmap.createBitmap(gray, origW, origH, Bitmap.Config.ARGB_8888)
+            }
+            for (y in 0 until nh) {
+                val srow = y * stride
+                val drow = y * nw
+                for (x in 0 until nw) {
+                    val sample = prob[srow + x]
+                    val v = if (sample.isFinite()) (sample * 255f).toInt().coerceIn(0, 255) else 0
+                    gray[drow + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                }
+            }
+            val small = Bitmap.createBitmap(gray, nw, nh, Bitmap.Config.ARGB_8888)
+            val scaled = try {
+                Bitmap.createScaledBitmap(small, origW, origH, true)
+            } catch (t: Throwable) {
+                small.recycle()
+                throw t
+            }
+            if (scaled !== small) small.recycle()
+            if (scaled !== small && scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
+                var transferred = false
+                return try {
+                    val chunkRows = minOf(64, origH)
+                    val buf = IntArray(origW * chunkRows)
+                    for (y in 0 until origH step chunkRows) {
+                        val rows = minOf(chunkRows, origH - y)
+                        val count = origW * rows
+                        scaled.getPixels(buf, 0, origW, 0, y, origW, rows)
+                        for (i in 0 until count) {
+                            buf[i] = if ((buf[i] and 0xFF) > th) MASK_ON else MASK_OFF
+                        }
+                        scaled.setPixels(buf, 0, origW, 0, y, origW, rows)
+                    }
+                    transferred = true
+                    scaled
+                } finally {
+                    if (!transferred) scaled.recycle()
+                }
+            }
+            val px = try {
+                IntArray(origW * origH).also { scaled.getPixels(it, 0, origW, 0, 0, origW, origH) }
+            } finally {
+                scaled.recycle()
+            }
+            for (i in px.indices) px[i] = if ((px[i] and 0xFF) > th) MASK_ON else MASK_OFF
+            return Bitmap.createBitmap(px, origW, origH, Bitmap.Config.ARGB_8888)
+        }
+
+        internal fun formatForwardFailure(rc: Int, inW: Int, inH: Int): String = when (rc) {
+            -1 -> "NCNN DBNet 輸出為空／型別不符或 handle 無效 (rc=-1)"
+            -2 -> "NCNN DBNet 輸入尺寸或緩衝長度無效 (rc=-2, in=${inW}x$inH)"
+            -3 -> "NCNN DBNet extractor input/extract 失敗 (rc=-3)"
+            -4 -> "NCNN DBNet 輸出尺寸與輸入 ${inW}x$inH 不符或超出緩衝上限 (rc=-4)"
+            -100 -> "NCNN DBNet 原生記憶體不足或 JNI 例外 (rc=-100)"
+            else -> "NCNN DBNet forward 失敗 (rc=$rc, in=${inW}x$inH)"
+        }
 
         /**
          * DBNet 的前處理：resize_aspect 到長邊 [size]、pad 到 256 倍數、/127.5−1。
@@ -139,9 +342,12 @@ class Detector(
             pageH: Int,
             cfg: DetectorConfig = DetectorConfig(),
         ): Detection {
+            require(input.w > 0 && input.h > 0 && input.w.toLong() * input.h <= db.size) {
+                "DBNet probability grid ${input.w}x${input.h} exceeds buffer size ${db.size}"
+            }
             val area = input.w * input.h
             val prob = FloatArray(area)
-            for (i in 0 until area) prob[i] = 1f / (1f + exp(-db[i]))
+            sigmoidForThreshold(db, prob, area, cfg.dbBinThreshold)
             val lines = linesFromProbMap(
                 cfg, prob, input.w, input.h, input.ratio, pageW, pageH,
                 cfg.dbBinThreshold, cfg.dbBoxThreshold, cfg.dbUnclipRatio,
@@ -152,8 +358,22 @@ class Detector(
             return Detection(lines, textMask)
         }
 
+        private fun sigmoidForThreshold(src: FloatArray, dst: FloatArray, area: Int, thresh: Float) {
+            if (thresh in 1e-5f..0.9999f) {
+                val logitLo = ln(thresh.toDouble() / (1.0 - thresh.toDouble())).toFloat() - 0.05f
+                for (i in 0 until area) {
+                    val raw = src[i]
+                    dst[i] = if (raw > logitLo) 1f / (1f + exp(-raw)) else 0f
+                }
+            } else {
+                for (i in 0 until area) {
+                    dst[i] = 1f / (1f + exp(-src[i]))
+                }
+            }
+        }
+
         private fun segToMask(
-                cfg: DetectorConfig,
+            cfg: DetectorConfig,
             s: FloatArray,
             srcW: Int,
             srcH: Int,
@@ -163,33 +383,73 @@ class Detector(
         ): Bitmap {
             val nw = (origW * ratio).roundToInt().coerceIn(1, srcW)
             val nh = (origH * ratio).roundToInt().coerceIn(1, srcH)
+            val th = (cfg.segThreshold * 255f).toInt()
             // 有效區轉灰階小圖
             val gray = IntArray(nw * nh)
+            if (nw == origW && nh == origH) {
+                // Fast path 1: 1:1 resolution needs no intermediate Bitmap or scaling.
+                for (y in 0 until nh) {
+                    val srow = y * srcW
+                    val drow = y * nw
+                    for (x in 0 until nw) {
+                        val sample = s[srow + x]
+                        val v = if (sample.isFinite()) (sample * 255f).toInt().coerceIn(0, 255) else 0
+                        gray[drow + x] = if (v > th) MASK_ON else MASK_OFF
+                    }
+                }
+                return Bitmap.createBitmap(gray, origW, origH, Bitmap.Config.ARGB_8888)
+            }
             for (y in 0 until nh) {
                 val srow = y * srcW
                 val drow = y * nw
                 for (x in 0 until nw) {
-                    val v = (s[srow + x] * 255f).toInt().coerceIn(0, 255)
+                    val sample = s[srow + x]
+                    val v = if (sample.isFinite()) (sample * 255f).toInt().coerceIn(0, 255) else 0
                     gray[drow + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
                 }
             }
             val small = Bitmap.createBitmap(gray, nw, nh, Bitmap.Config.ARGB_8888)
-            val scaled = Bitmap.createScaledBitmap(small, origW, origH, true) // 雙線性，比照 cv2.resize
-            // ★ createScaledBitmap 在「目標尺寸＝來源尺寸」時回傳同一物件（scaled === small）→ 不可先 recycle small，
-            //   否則等於把 scaled 也 recycle 掉、下面 getPixels 會崩（"getPixels on a recycled bitmap"）。
-            //   觸發條件：頁尺寸使 r=min(size/h,size/w)=1.0（如 720×1024、size=1024）→ nw,nh==origW,origH。
-            //   故：先 getPixels，再「只在 scaled 為不同物件時」recycle 它，最後一律 recycle small。
-            val th = (cfg.segThreshold * 255f).toInt()
-            val px = IntArray(origW * origH)
-            scaled.getPixels(px, 0, origW, 0, 0, origW, origH)
-            if (scaled !== small) scaled.recycle()
-            small.recycle()
+            val scaled = try {
+                Bitmap.createScaledBitmap(small, origW, origH, true) // 雙線性，比照 cv2.resize
+            } catch (t: Throwable) {
+                small.recycle()
+                throw t
+            }
+            if (scaled !== small) {
+                small.recycle()
+            }
+            if (scaled !== small && scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888) {
+                // Fast path 2: threshold scaled in-place in 64-row chunks and return it directly.
+                var transferred = false
+                return try {
+                    val chunkRows = minOf(64, origH)
+                    val buf = IntArray(origW * chunkRows)
+                    for (y in 0 until origH step chunkRows) {
+                        val rows = minOf(chunkRows, origH - y)
+                        val count = origW * rows
+                        scaled.getPixels(buf, 0, origW, 0, y, origW, rows)
+                        for (i in 0 until count) {
+                            buf[i] = if ((buf[i] and 0xFF) > th) MASK_ON else MASK_OFF
+                        }
+                        scaled.setPixels(buf, 0, origW, 0, y, origW, rows)
+                    }
+                    transferred = true
+                    scaled
+                } finally {
+                    if (!transferred) scaled.recycle()
+                }
+            }
+            val px = try {
+                IntArray(origW * origH).also { scaled.getPixels(it, 0, origW, 0, 0, origW, origH) }
+            } finally {
+                scaled.recycle()
+            }
             for (i in px.indices) px[i] = if ((px[i] and 0xFF) > th) MASK_ON else MASK_OFF
             return Bitmap.createBitmap(px, origW, origH, Bitmap.Config.ARGB_8888)
         }
 
         private fun linesFromProbMap(
-                cfg: DetectorConfig,
+            cfg: DetectorConfig,
             prob: FloatArray,
             gridW: Int,
             gridH: Int,
@@ -200,70 +460,111 @@ class Detector(
             scoreThresh: Float,
             unclip: Float,
         ): List<TextLine> {
+            require(gridW > 0 && gridH > 0 && gridW.toLong() * gridH <= prob.size) {
+                "DBNet probability grid ${gridW}x$gridH exceeds buffer size ${prob.size}"
+            }
+            val area = gridW * gridH
             val thresh = binThresh
-            val visited = BooleanArray(prob.size)
-            val stack = IntArray(prob.size)
+            val visited = BooleanArray(area)
+            var stack = IntArray(minOf(area, 4096))
             val out = ArrayList<TextLine>()
-            val boundary = ArrayList<Pt>()
+            val canPackCoords = gridW <= 32767 && gridH <= 32767
+            var boundaryPacked = if (canPackCoords) IntArray(minOf(area, 1024)) else IntArray(0)
+            val boundaryFallback = if (canPackCoords) null else ArrayList<Pt>()
 
-            for (seed in prob.indices) {
-                if (visited[seed] || prob[seed] <= thresh) continue
+            for (seedY in 0 until gridH) {
+                val seedRow = seedY * gridW
+                for (seedX in 0 until gridW) {
+                    val seed = seedRow + seedX
+                    if (visited[seed] || !(prob[seed] > thresh)) continue
 
-                var sp = 0
-                stack[sp++] = seed
-                visited[seed] = true
-                boundary.clear()
-                var sum = 0f
-                var cnt = 0
+                    var sp = 0
+                    stack[sp++] = if (canPackCoords) (seedY shl 16) or seedX else seed
+                    visited[seed] = true
+                    var boundaryCount = 0
+                    boundaryFallback?.clear()
+                    var sum = 0f
+                    var cnt = 0
 
-                while (sp > 0) {
-                    val idx = stack[--sp]
-                    val x = idx % gridW
-                    val y = idx / gridW
-                    sum += prob[idx]
-                    cnt++
-                    var isBoundary = false
+                    while (sp > 0) {
+                        val entry = stack[--sp]
+                        val x: Int
+                        val y: Int
+                        val idx: Int
+                        if (canPackCoords) {
+                            y = entry ushr 16
+                            x = entry and 0xFFFF
+                            idx = y * gridW + x
+                        } else {
+                            idx = entry
+                            x = idx % gridW
+                            y = idx / gridW
+                        }
+                        sum += prob[idx]
+                        cnt++
+                        var isBoundary = false
 
-                    var dy = -1
-                    while (dy <= 1) {
-                        var dx = -1
-                        while (dx <= 1) {
-                            if (dx != 0 || dy != 0) {
-                                val nx = x + dx
-                                val ny = y + dy
-                                if (nx in 0 until gridW && ny in 0 until gridH) {
-                                    val nidx = ny * gridW + nx
-                                    if (prob[nidx] > thresh) {
-                                        if (!visited[nidx]) {
-                                            visited[nidx] = true
-                                            stack[sp++] = nidx
+                        var dy = -1
+                        while (dy <= 1) {
+                            val ny = y + dy
+                            val yValid = ny in 0 until gridH
+                            val nRow = if (yValid) ny * gridW else 0
+                            var dx = -1
+                            while (dx <= 1) {
+                                if (dx != 0 || dy != 0) {
+                                    val nx = x + dx
+                                    if (yValid && nx in 0 until gridW) {
+                                        val nidx = nRow + nx
+                                        if (prob[nidx] > thresh) {
+                                            if (!visited[nidx]) {
+                                                visited[nidx] = true
+                                                if (sp == stack.size) {
+                                                    val nextCap = minOf(area.toLong(), stack.size.toLong() * 2L).toInt()
+                                                    stack = stack.copyOf(nextCap)
+                                                }
+                                                stack[sp++] = if (canPackCoords) (ny shl 16) or nx else nidx
+                                            }
+                                        } else if (dx == 0 || dy == 0) {
+                                            isBoundary = true
                                         }
                                     } else if (dx == 0 || dy == 0) {
                                         isBoundary = true
                                     }
-                                } else if (dx == 0 || dy == 0) {
-                                    isBoundary = true
                                 }
+                                dx++
                             }
-                            dx++
+                            dy++
                         }
-                        dy++
+                        if (isBoundary) {
+                            if (canPackCoords) {
+                                if (boundaryCount == boundaryPacked.size) {
+                                    val nextCap = minOf(area.toLong(), boundaryPacked.size.toLong() * 2L).toInt()
+                                    boundaryPacked = boundaryPacked.copyOf(nextCap)
+                                }
+                                boundaryPacked[boundaryCount++] = (x shl 16) or y
+                            } else {
+                                boundaryFallback!!.add(Pt(x.toFloat(), y.toFloat()))
+                            }
+                        }
                     }
-                    if (isBoundary) boundary.add(Pt(x.toFloat(), y.toFloat()))
-                }
 
-                val score = if (cnt > 0) sum / cnt else 0f
-                if (score < scoreThresh) continue
-                val rect = Geometry.minAreaRect(boundary) ?: continue
-                if (min(rect.w, rect.h) < cfg.minSide) continue
+                    val score = if (cnt > 0) sum / cnt else 0f
+                    if (score < scoreThresh) continue
+                    val rect = if (canPackCoords) {
+                        Geometry.minAreaRectFromPacked(boundaryPacked, boundaryCount)
+                    } else {
+                        Geometry.minAreaRect(boundaryFallback!!)
+                    } ?: continue
+                    if (min(rect.w, rect.h) < cfg.minSide) continue
 
-                val quad = rect.unclip(unclip).corners().map {
-                    Pt(
-                        (it.x / ratio).coerceIn(0f, origW.toFloat()),
-                        (it.y / ratio).coerceIn(0f, origH.toFloat()),
-                    )
+                    val quad = rect.unclip(unclip).corners().map {
+                        Pt(
+                            (it.x / ratio).coerceIn(0f, origW.toFloat()),
+                            (it.y / ratio).coerceIn(0f, origH.toFloat()),
+                        )
+                    }
+                    out.add(TextLine(quad, score))
                 }
-                out.add(TextLine(quad, score))
             }
             return out
         }

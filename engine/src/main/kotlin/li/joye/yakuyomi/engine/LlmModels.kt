@@ -4,10 +4,10 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
+import org.json.JSONArray
+import org.json.JSONException
 import java.util.concurrent.TimeUnit
 
 /** 一個可選模型（id＝送給 API 的字串；name＝顯示用，目前同 id）。 */
@@ -25,9 +25,12 @@ data class ModelInfo(val id: String, val name: String)
  */
 object LlmModels {
 
+    class ListResult(val models: List<ModelInfo>, val failure: FailureKind? = null)
+
     private const val TAG = "LlmModels"
 
     private val client = OkHttpClient.Builder()
+        .addNetworkInterceptor { chain -> chain.proceed(chain.request()).withBoundedRetryAfter() }
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
@@ -40,7 +43,7 @@ object LlmModels {
      *
      * [list] 的形狀不變（失敗一律回空清單、不拋、不擋使用者），但原本例外被整個吞掉 → 「抓取模型」失敗時
      * 使用者看不到原因（key 錯？端點不對？沒網路？）。把原因留在這，呼叫端要顯示就讀得到、不想理就無視。
-     * 單一按鈕觸發、非併發熱路徑（@Volatile 保跨執行緒可見即可）。
+     * Concurrent callers that need their own result use [listDetailed].
      */
     @Volatile
     var lastError: String? = null
@@ -53,61 +56,96 @@ object LlmModels {
      * @return 模型清單（已依 id 排序）；任何失敗回空清單。
      */
     suspend fun list(modelsUrl: String, source: ModelSource, apiKey: String): List<ModelInfo> =
+        listDetailed(modelsUrl, source, apiKey).models
+
+    suspend fun listDetailed(modelsUrl: String, source: ModelSource, apiKey: String): ListResult =
+        listDetailed(modelsUrl, source, apiKey, client)
+
+    internal suspend fun listDetailed(
+        modelsUrl: String,
+        source: ModelSource,
+        apiKey: String,
+        httpClient: OkHttpClient,
+    ): ListResult =
         withContext(Dispatchers.IO) {
             lastError = null
             if (source == ModelSource.NONE || modelsUrl.isBlank()) {
-                return@withContext emptyList()
+                return@withContext ListResult(emptyList())
             }
             try {
-                when (source) {
-                    ModelSource.OPENAI -> fetchOpenAI(modelsUrl, apiKey)
-                    ModelSource.GEMINI -> fetchGemini(modelsUrl, apiKey)
+                val models = when (source) {
+                    ModelSource.OPENAI -> fetchOpenAI(modelsUrl, apiKey, httpClient)
+                    ModelSource.GEMINI -> fetchGemini(modelsUrl, apiKey, httpClient)
                     ModelSource.NONE -> emptyList()
                 }
+                ListResult(models)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (error: Error) {
+                throw error
             } catch (t: Throwable) {
                 // 例外照舊吞掉（回空清單＝退回手動輸入、不擋使用者），但原因留在 [lastError] 供 UI 顯示。
                 lastError = safeHttpError(t)
-                Log.w(TAG, "列模型失敗（退回手動輸入）：$lastError")
-                emptyList()
+                runCatching { Log.w(TAG, "列模型失敗（退回手動輸入）：$lastError") }
+                val failure = if (t is JSONException || t is JsonNestingTooDeepException) {
+                    FailureKind.INVALID_RESPONSE
+                } else {
+                    requestFailureKind(t)
+                }
+                ListResult(emptyList(), failure)
             }
         }
 
     /** OpenAI 相容：`data[].id`。 */
-    private suspend fun fetchOpenAI(url: String, apiKey: String): List<ModelInfo> {
+    private suspend fun fetchOpenAI(url: String, apiKey: String, httpClient: OkHttpClient): List<ModelInfo> {
+        val validated = LlmProviders.validateLlmEndpointUrl(
+            url,
+            providerId = "custom",
+            hasApiKey = apiKey.isNotBlank(),
+            requireHttps = false,
+        )
         val req = Request.Builder()
-            .url(url)
+            .url(validated)
             .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
             .get()
             .build()
-        val text = client.executeBounded(req)
-        val arr = JSONObject(text).getJSONArray("data")
-        return (0 until arr.length())
-            .map { arr.getJSONObject(it).getString("id") }
-            .map { ModelInfo(it, it) }
-            .sortedBy { it.id }
+        val obj = parseLlmResponseObject(httpClient.executeBounded(req))
+        return modelList(obj.getJSONArray("data"), ModelSource.OPENAI)
     }
 
     /** Gemini native：`models[]` 濾 `generateContent`、name 去 `models/`。 */
-    private suspend fun fetchGemini(url: String, apiKey: String): List<ModelInfo> {
-        val full = url.toHttpUrl().newBuilder().setQueryParameter("pageSize", "1000").build()
+    private suspend fun fetchGemini(url: String, apiKey: String, httpClient: OkHttpClient): List<ModelInfo> {
+        val validated = LlmProviders.validateLlmEndpointUrl(
+            url,
+            providerId = "custom",
+            hasApiKey = apiKey.isNotBlank(),
+            requireHttps = true,
+        )
+        val full = validated.newBuilder().setQueryParameter("pageSize", "1000").build()
         val req = Request.Builder().url(full)
             .apply { if (apiKey.isNotBlank()) header("x-goog-api-key", apiKey) }
             .get().build()
-        val text = client.executeBounded(req)
-        val obj = JSONObject(text)
+        val obj = parseLlmResponseObject(httpClient.executeBounded(req))
         if (!obj.has("models")) return emptyList()
-        val arr = obj.getJSONArray("models")
-        val out = ArrayList<ModelInfo>(arr.length())
-        for (i in 0 until arr.length()) {
-            val m = arr.getJSONObject(i)
-            val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
-            val supportsChat = (0 until methods.length()).any { methods.getString(it) == "generateContent" }
-            if (!supportsChat) continue
-            val name = m.getString("name").substringAfterLast('/')
-            out.add(ModelInfo(name, name))
+        return modelList(obj.getJSONArray("models"), ModelSource.GEMINI)
+    }
+
+    private fun modelList(rows: JSONArray, source: ModelSource): List<ModelInfo> {
+        val gemini = source == ModelSource.GEMINI
+        val idField = if (gemini) "name" else "id"
+        val ids = sortedSetOf<String>()
+        var malformed = false
+        for (i in 0 until rows.length()) {
+            val row = rows.optJSONObject(i)
+            if (gemini && row != null) {
+                val methods = row.optJSONArray("supportedGenerationMethods") ?: continue
+                if ((0 until methods.length()).none { methods.opt(it) == "generateContent" }) continue
+            }
+            val raw = row?.opt(idField) as? String
+            val id = if (gemini) raw?.substringAfterLast('/') else raw
+            if (id.isNullOrBlank()) malformed = true else ids.add(id)
         }
-        return out.sortedBy { it.id }
+        if (ids.isEmpty() && malformed) throw JSONException("No usable model identifiers")
+        return ids.map { ModelInfo(it, it) }
     }
 }

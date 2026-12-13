@@ -98,26 +98,40 @@ internal fun hasLowerTerminalRingWithUpperStem(pixels: IntArray, width: Int, hei
         return queue.copyOf(count)
     }
     val core = component(128) ?: return false
-    val left = core.minOf { it % width }
-    val right = core.maxOf { it % width }
-    val top = core.minOf { it / width }
-    val bottom = core.maxOf { it / width }
+    var left = width
+    var right = -1
+    var top = height
+    var bottom = -1
+    for (idx in core) {
+        val x = idx % width
+        val y = idx / width
+        if (x < left) left = x
+        if (x > right) right = x
+        if (y < top) top = y
+        if (y > bottom) bottom = y
+    }
     val cw = right - left + 1
     val ch = bottom - top + 1
     if (left <= roiLeft || right >= width - 1 || top == 0 || bottom >= height - 1 ||
         cw < 4 || cw > height * 0.42f || ch < height * 0.6f || top > height * 0.3f
     ) return false
-    val membership = core.toHashSet()
+    val inCore = BooleanArray(cw * ch)
+    for (idx in core) inCore[(idx / width - top) * cw + (idx % width - left)] = true
+    fun isCore(x: Int, y: Int): Boolean =
+        x in left..right && y in top..bottom && inCore[(y - top) * cw + (x - left)]
     var bodyTop = height
     var bodyBottom = -1
     var bodyRight = -1
-    for (y in 0 until height) for (x in 0 until width) {
-        val index = y * width + x
-        if (!dark(index) || index in membership) continue
-        if (x in left..right) return false
-        bodyTop = minOf(bodyTop, y)
-        bodyBottom = maxOf(bodyBottom, y)
-        bodyRight = maxOf(bodyRight, x)
+    for (y in 0 until height) {
+        val row = y * width
+        for (x in 0 until width) {
+            val index = row + x
+            if (!dark(index) || isCore(x, y)) continue
+            if (x in left..right) return false
+            bodyTop = minOf(bodyTop, y)
+            bodyBottom = maxOf(bodyBottom, y)
+            bodyRight = maxOf(bodyRight, x)
+        }
     }
     if (bodyBottom - bodyTop + 1 < height * 0.55f || abs(bottom - bodyBottom) > height * 0.18f ||
         bodyRight < height / 2 || left - bodyRight !in 2..(height * 0.6f).toInt()
@@ -173,13 +187,21 @@ internal fun hasLowerTerminalRingWithUpperStem(pixels: IntArray, width: Int, hei
     if (stemBottom - top + 1 < height * 0.35f || ringHeight < 4 || ringHeight > height * 0.42f ||
         cw.toFloat() / ringHeight !in 0.65f..1.6f
     ) return false
-    val stem = core.filter { it / width <= stemBottom }
-    if (stem.maxOf { it % width } - stem.minOf { it % width } + 1 > maxShaftWidth) return false
+    var stemMinX = width
+    var stemMaxX = -1
+    for (idx in core) {
+        if (idx / width <= stemBottom) {
+            val x = idx % width
+            if (x < stemMinX) stemMinX = x
+            if (x > stemMaxX) stemMaxX = x
+        }
+    }
+    if (stemMaxX - stemMinX + 1 > maxShaftWidth) return false
     // A pale bridge, gray background or neighboring body is not an independently detached shape.
     val antialiased = component(250) ?: return false
     return antialiased.none {
         val x = it % width
         val y = it / width
-        x !in left - 2..right + 2 || y !in top - 2..bottom + 2 || (dark(it) && it !in membership)
+        x !in left - 2..right + 2 || y !in top - 2..bottom + 2 || (dark(it) && !isCore(x, y))
     }
 }

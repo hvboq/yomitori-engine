@@ -122,7 +122,101 @@ object Geometry {
         return best
     }
 
-    // —— 多邊形距離/面積：取代 shapely Polygon.distance / .area（grouping 用，§6 cv2/shapely→手刻） ——
+    private fun crossPacked(o: Int, a: Int, b: Int): Float {
+        val ox = (o ushr 16).toFloat()
+        val oy = (o and 0xFFFF).toFloat()
+        val ax = (a ushr 16).toFloat()
+        val ay = (a and 0xFFFF).toFloat()
+        val bx = (b ushr 16).toFloat()
+        val by = (b and 0xFFFF).toFloat()
+        return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+    }
+
+    /**
+     * Zero-boxing [minAreaRect] over packed `(x shl 16) or y` coordinates (`x, y in 0..32767`).
+     * Sorts [packed] `[0 until count]` in-place when `count >= 3` and returns bit-identical [RotRect] to [minAreaRect].
+     */
+    fun minAreaRectFromPacked(packed: IntArray, count: Int): RotRect? {
+        if (count < 2) return null
+        val hull: IntArray
+        val hullSize: Int
+        if (count < 3) {
+            hull = packed
+            hullSize = count
+        } else {
+            java.util.Arrays.sort(packed, 0, count)
+            val lower = IntArray(count)
+            var lowerSize = 0
+            for (i in 0 until count) {
+                val p = packed[i]
+                while (lowerSize >= 2 && crossPacked(lower[lowerSize - 2], lower[lowerSize - 1], p) <= 0f) {
+                    lowerSize--
+                }
+                lower[lowerSize++] = p
+            }
+            val upper = IntArray(count)
+            var upperSize = 0
+            for (i in count - 1 downTo 0) {
+                val p = packed[i]
+                while (upperSize >= 2 && crossPacked(upper[upperSize - 2], upper[upperSize - 1], p) <= 0f) {
+                    upperSize--
+                }
+                upper[upperSize++] = p
+            }
+            lowerSize--
+            upperSize--
+            hullSize = lowerSize + upperSize
+            if (hullSize < 2) return null
+            hull = IntArray(hullSize)
+            System.arraycopy(lower, 0, hull, 0, lowerSize)
+            System.arraycopy(upper, 0, hull, lowerSize, upperSize)
+        }
+        var bestArea = Float.MAX_VALUE
+        var best: RotRect? = null
+        for (i in 0 until hullSize) {
+            val a = hull[i]
+            val b = hull[(i + 1) % hullSize]
+            val ax = (a ushr 16).toFloat()
+            val ay = (a and 0xFFFF).toFloat()
+            val bx = (b ushr 16).toFloat()
+            val by = (b and 0xFFFF).toFloat()
+            var ex = bx - ax
+            var ey = by - ay
+            val len = hypot(ex.toDouble(), ey.toDouble()).toFloat()
+            if (len < 1e-6f) continue
+            ex /= len
+            ey /= len
+            var minU = Float.MAX_VALUE
+            var maxU = -Float.MAX_VALUE
+            var minV = Float.MAX_VALUE
+            var maxV = -Float.MAX_VALUE
+            for (j in 0 until hullSize) {
+                val p = hull[j]
+                val px = (p ushr 16).toFloat()
+                val py = (p and 0xFFFF).toFloat()
+                val dx = px - ax
+                val dy = py - ay
+                val u = dx * ex + dy * ey
+                val v = -dx * ey + dy * ex
+                if (u < minU) minU = u
+                if (u > maxU) maxU = u
+                if (v < minV) minV = v
+                if (v > maxV) maxV = v
+            }
+            val w = maxU - minU
+            val h = maxV - minV
+            val area = w * h
+            if (area < bestArea) {
+                bestArea = area
+                val cu = (minU + maxU) / 2f
+                val cv = (minV + maxV) / 2f
+                val cx = ax + cu * ex - cv * ey
+                val cy = ay + cu * ey + cv * ex
+                best = RotRect(cx, cy, ex, ey, w, h)
+            }
+        }
+        return best
+    }
 
     /** 凸包面積（shoelace）。對齊 MultiPoint(pts).convex_hull.area。 */
     fun polyArea(poly: List<Pt>): Float {

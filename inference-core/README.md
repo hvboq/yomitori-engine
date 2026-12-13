@@ -39,7 +39,8 @@ So every native entry point stays in this module, even the ones only one side us
 | JNI entry (`NcnnBackend_…`) | Kotlin wrapper | Used by |
 |---|---|---|
 | `createNetNative`, `createNetExNative` | `createNet`, `createNetEx` | every model |
-| `createNetLoadDiagnosticNative`, `readNetOptionsDiagnosticNative`, `releaseNetLoadDiagnosticNative` | explicit `@NcnnLoadDiagnosticApi` functions | private diagnostic fixtures only |
+| `createNetLoadDiagnosticNative`, `releaseNetLoadDiagnosticNative` | explicit `@NcnnLoadDiagnosticApi` functions | private diagnostic fixtures only |
+| `readNetOptionsDiagnosticNative` | explicit diagnostic option readers | private fixtures and opt-in inspection of an idle, already-owned engine |
 | `initThreadPoolNative` | private `ensureThreadPool` | `NcnnBackend` itself |
 | `releaseNet` | `releaseNet` | every model |
 | `detectDbnetNative` | `detectDbnet` | `Detector` (translation and night reading) |
@@ -71,6 +72,22 @@ Night reading on its own therefore carries the small OCR and inpaint functions i
 Rank zero is checked against an independent legacy greedy reduction of the same forward output, including each ID and float's raw bits. Preserve signed zero and raw float bits when exporting scores. A separate call to the old `ocrCtc` entry tests cross-forward parity; neither comparison substitutes for checking public `Ocr.recognize`, which can apply context fallback, correction and recovery.
 
 The diagnostic accepts height 48, width 8..8199, T=`width/4-1` in 1..2048, vocabulary size 8..65536, exact CHW length `3*width*height`, and positional encoding of at least `320*T` values. Shape, overflow, finite-score and allocation failures propagate. Pass the owning OCR net's actual thread count: native code verifies it, and the wrapper uses the existing forward gate and multi-thread inference lock. Keep the owner alive, use its single executor, and finish every synchronous call before close/release; the forward lock does not protect handle lifetime. Diagnostic staging uses bounded nothrow allocations without changing the existing `-fno-exceptions` build option or the single-library layout.
+
+## Current runtime observations
+
+`@EngineRuntimeDiagnosticsApi` allows an explicit inspection of already-owned
+components. Hold the owner's lifetime lease and exclude inference and close for
+the entire call. The reader neither creates nor forwards a Net. Ordinary creation,
+forward and release paths do not collect these snapshots.
+
+The snapshots contain numeric configuration, enum selections and actual Net
+options. The engine module also exposes the current OCR variant and a bounded
+canonical digest of its ordered dictionary. Configuration floats retain raw bits.
+A custom OCR implementation without the inspection capability is unknown. Paths,
+recognized text, translator credentials and configuration signatures are excluded.
+Current options do not identify selected kernels or the bytes consumed at load:
+`modelFileIdentity` remains `NOT_RECORDED`. Hashing a current disk candidate later
+does not establish that an already-warm Net consumed those bytes.
 
 ## Native load diagnostics
 

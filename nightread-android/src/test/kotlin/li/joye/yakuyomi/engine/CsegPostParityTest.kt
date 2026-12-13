@@ -83,4 +83,27 @@ class CsegPostParityTest {
         assertTrue("聯集遮罩 IoU $iou 太低", iou >= 0.999)
         assertTrue("不同像素 $diff 太多", diff <= w * h / 1000)
     }
+
+    @Test
+    fun extremeAspectRatiosClampDimensionsAndProduceValidMask() {
+        val outs = CsegPost.allocOutputs()
+        val hw0 = (CsegPost.SIZE / CsegPost.STRIDES[0]) * (CsegPost.SIZE / CsegPost.STRIDES[0])
+        // Inject one above-threshold detection with positive mask bias so unionMask executes resampling.
+        outs[0][0] = 2.0f
+        outs[3][2 * hw0] = 4.0f
+        outs[3][3 * hw0] = 4.0f
+        outs[6][168 * hw0] = 2.0f
+
+        for ((w, h) in listOf(1 to 2000, 2000 to 1, 35 to 50000, 50000 to 35)) {
+            val pixels = IntArray(w * h) { 0xFF808080.toInt() }
+            val pre = CsegPost.preprocess(pixels, w, h)
+            assertTrue("nw must be >= 1 for ${w}x$h, got ${pre.nw}", pre.nw >= 1)
+            assertTrue("nh must be >= 1 for ${w}x$h, got ${pre.nh}", pre.nh >= 1)
+            assertTrue("preprocess output must be finite for ${w}x$h", pre.chw.all { it.isFinite() })
+
+            val mask = CsegPost.unionMask(outs, pre.nw, pre.nh, w, h)
+            assertEquals("mask length for ${w}x$h", w * h, mask.size)
+            assertTrue("injected detection should activate mask pixels for ${w}x$h", mask.any { it })
+        }
+    }
 }

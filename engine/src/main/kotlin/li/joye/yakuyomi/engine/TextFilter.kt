@@ -19,7 +19,7 @@ internal object TextFilter {
 
     /** 回傳「保留」的區（過濾掉 should-filter 的）。 */
     fun apply(regions: List<TextRegion>, filterText: String? = null): List<TextRegion> {
-        val re = filterText?.let { runCatching { Regex(it) }.getOrNull() }
+        val re = filterText?.takeIf { it.isNotEmpty() }?.let { runCatching { Regex(it) }.getOrNull() }
         return regions.filter { !shouldFilter(it, re) }
     }
 

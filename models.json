@@ -1,81 +1,133 @@
 {
-  "version": "models-v5",
-  "note": "Auto-download manifest. The engine fetches this (ModelDownloader.fetchManifest), downloads each url into the app's models dir, and verifies sha256. v4 moves OCR to NCNN — mixed precision: fp16 backbone + fp32 transformer via ncnn's per-layer featmask plus an explicit Cast layer; the sinusoidal positional encoding is fed as a second input, so any strip width works. On-device it is ~23% faster than the previous ORT int8 model and reads the small kana int8 got wrong (241/242 lines matching fp32 on 9 pages, vs 223/242 for int8). The engine no longer depends on ONNX Runtime. The _mixed param needs an arm82 (fp16) CPU — the engine falls back to the plain param otherwise; both params share one .bin. Detector (models-v3) and inpaint (models-v2) are unchanged and their urls still point at those releases. NCNN roles ship as .param + .bin (all files required). Translation weights (detector/ocr/inpainter) are GPL-3.0; see docs/MODELS.md. Urls point at this repo's GitHub release assets. v5 adds role \"charseg\" (night-reading character masks, backend ncnn, both fp16): manga_seg_s (YOLO11-seg, 20 MB) + cartoonseg (CartoonSegmentation RTMDet-Ins, 126 MB), unioned on device (~1.2-1.4 s/page). They are downloaded with everything else but only the night-reading renderer (NightReadRenderer) uses them; translation readiness does not depend on them. Their licensing differs from the GPL-3.0 translation weights: see each charseg entry's license/note (redistributed for research/non-commercial use with attribution; removed on rights-holder request; bring-your-own-model works). Translation roles (detector v3, ocr v4, inpainter v2) are unchanged and still point at those releases.",
+  "version": "models-v6",
+  "note": "Aidoku V2 5-model NCNN translation pipeline manifest (plus visually-gated 3-gram character LM and optional NightRead character segmentation models). v6 migrates all 5 core translation models to Aidoku V2: (1) S1 Layout Detection: koharu_rfdetr_648 (mayocream/koharu-layout-highres RFDETRSeg2XLarge @ 648x648, 4 classes text/sfx/balloon/frame, Apache-2.0); (2) S2 Text Detection: manga_det_v03 (Kellenok/PP-OCRv6_manga det v0.3, dynamic stride-32 up to 1120px, Apache-2.0); (3) S3 Text Recognition: manga_rec_v03 + manga_rec_v03_mixed (Kellenok/PP-OCRv6_manga rec v0.3, height 48 dynamic width 32..2400, 19054-char dict, Apache-2.0) + manga_ngram_v03.bin (MNG3DATA order-3 visually-gated character LM); (4) S6 Removal Mask: mask_unet_s6 (6-channel per-block glyph segmentation U-Net); (5) S7 Inpainting: aot_1024 (mayocream/aot-inpainting whole-page aspect-preserving 1024x1024 AOT-GAN, MIT). NightRead charseg roles from v5 remain optional and independent of translation readiness.",
   "models": [
     {
-      "role": "detector",
+      "role": "layout",
       "backend": "ncnn",
-      "name": "dbnet_detect.ncnn.param",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v3/dbnet_detect.ncnn.param",
-      "size": 13392,
-      "sha256": "9e6db2f8c6b0662ab00eb2100b3373d3c984a235eaac0e61c0b2a484ee1ff7b5",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator",
-      "note": "DBNet (m-i-t default detector). resize_aspect to 1024 (pad to 256 multiples); rectangular input avoids ncnn's 832-992 square crash band. fp16 storage (153MB); int8 quant drops all boxes so not used."
+      "name": "koharu_rfdetr_648.ncnn.param",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/koharu_rfdetr_648.ncnn.param",
+      "size": 143130,
+      "sha256": "19aead5b7019351965b0f5325cd952944068d1a3d6f5b0b970d607b0da70b9f0",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/mayocream/koharu-layout-highres",
+      "note": "Aidoku V2 Stage S1 Koharu RF-DETR 648 layout detector (text, sfx, balloon, frame). Merged two-stage single-Net NCNN graph (Stage A encoder + native top-300 anchor bridge + Stage B decoder) with unused segmentation head pruned."
+    },
+    {
+      "role": "layout",
+      "backend": "ncnn",
+      "name": "koharu_rfdetr_648.ncnn.bin",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/koharu_rfdetr_648.ncnn.bin",
+      "size": 69636236,
+      "sha256": "272c350b447392a022cda4693091b18f47c6cd3fb073b4d6b304231ede0d0bc1",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/mayocream/koharu-layout-highres"
     },
     {
       "role": "detector",
       "backend": "ncnn",
-      "name": "dbnet_detect.ncnn.bin",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v3/dbnet_detect.ncnn.bin",
-      "size": 153010556,
-      "sha256": "f57bdbede7764a534c56e88be0269602259a7fcd47e54e8b7d954fd0fcc55c3d",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator"
+      "name": "manga_det_v03.ncnn.param",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/manga_det_v03.ncnn.param",
+      "size": 36832,
+      "sha256": "9c68140cc80c9f911cb8ed0b7c291cf532b8f7820fb37ee9de2839c1f5070734",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Kellenok/PP-OCRv6_manga",
+      "note": "Aidoku V2 Stage S2 PP-OCRv6-Manga v0.3 DB text detector. Dynamic stride-32 BGR ImageNet-normalized canvas up to 1120px."
+    },
+    {
+      "role": "detector",
+      "backend": "ncnn",
+      "name": "manga_det_v03.ncnn.bin",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/manga_det_v03.ncnn.bin",
+      "size": 866920,
+      "sha256": "587ce5104f82da22f49e316fb2538811df4d0fed3ccd3f73123a7e96f615f952",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Kellenok/PP-OCRv6_manga"
     },
     {
       "role": "ocr",
       "backend": "ncnn",
-      "name": "ocr_48px_ctc.ncnn.param",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v4/ocr_48px_ctc.ncnn.param",
-      "size": 18133,
-      "sha256": "e701cfc5df9d3c55c9fd0a36725499d01d45c18e32946271fc26e580cd9901bd",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator",
-      "note": "48px CTC OCR on NCNN (parity/export_ocr_ncnn.py). Plain param: every layer at the net's global precision — the engine loads this one whenever the _mixed param can't be used (CPU without arm82 fp16, or fp16 storage turned off). Positional encoding is the second input (in1, T = floor(W/4) - 1), so any strip width works. Shares ocr_48px_ctc.ncnn.bin with the _mixed param."
+      "name": "manga_rec_v03.ncnn.param",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/manga_rec_v03.ncnn.param",
+      "size": 36088,
+      "sha256": "3aa5cbadea3cc86e74fdb9825a8af7bc7b339f81dc0512e0e700725519325ed3",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Kellenok/PP-OCRv6_manga",
+      "note": "Aidoku V2 Stage S3 PP-OCRv6-Manga v0.3 SVTRv2 text recognizer (plain param). Dynamic width 32..2400 at height 48, 19055 classes (blank + 19054-char dictionary). Shares manga_rec_v03.ncnn.bin with manga_rec_v03_mixed.ncnn.param."
     },
     {
       "role": "ocr",
       "backend": "ncnn",
-      "name": "ocr_48px_ctc_mixed.ncnn.param",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v4/ocr_48px_ctc_mixed.ncnn.param",
-      "size": 18438,
-      "sha256": "32e298deca3acb8ba95897ca8cccbd028582ae42a697c3c05b4eaefe198309e3",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator",
-      "note": "Mixed-precision param, the default on arm82 (asimdhp) CPUs: backbone convs fp16, transformer + char_pred forced to fp32 via per-layer featmask 31=7, with an explicit Cast (fp16 -> fp32) between them. Only valid with fp16 storage on the CPU — elsewhere the Cast would read fp32 as fp16, so the engine falls back to the plain param. Same .bin as the plain param (weight order unchanged)."
+      "name": "manga_rec_v03_mixed.ncnn.param",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/manga_rec_v03_mixed.ncnn.param",
+      "size": 37614,
+      "sha256": "79e38558d6017dbfc7aa865f0b7c7ee22f127c996e2518499d0fe68fe080e2df",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Kellenok/PP-OCRv6_manga",
+      "note": "Mixed-precision param for arm82 (asimdhp) CPUs: FP16 convolutional stem + FP32 SVTRv2 attention blocks and CTC projection with explicit Cast guards."
     },
     {
       "role": "ocr",
       "backend": "ncnn",
-      "name": "ocr_48px_ctc.ncnn.bin",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v4/ocr_48px_ctc.ncnn.bin",
-      "size": 83037664,
-      "sha256": "3e0a809441f5284871d18a3d757a7ec098c4b9ee64bdfd7ac776a84aa057c7a9",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator",
-      "note": "Weights (fp16 storage, ~83 MB; the retired int8 ONNX was 44 MB). Shared by both OCR params — always ship it from the same conversion as the params."
+      "name": "manga_rec_v03.ncnn.bin",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/manga_rec_v03.ncnn.bin",
+      "size": 10685156,
+      "sha256": "7dd6ffa75592d190170151e4ceca1187cab8c9d5022cfd246205c4242e4c348b",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Kellenok/PP-OCRv6_manga"
+    },
+    {
+      "role": "ocr",
+      "backend": "mng3",
+      "name": "manga_ngram_v03.bin",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/manga_ngram_v03.bin",
+      "size": 6418210,
+      "sha256": "cc262c0cdf2e01157ef1c1b7017ddf25d5bd38e5e4437b59fc471aa9e5908111",
+      "license": "Apache-2.0",
+      "source": "https://huggingface.co/Kellenok/PP-OCRv6_manga",
+      "note": "MNG3DATA v1 order-3 interpolated backoff character language model table for visually-gated top-4 CTC arbitration."
+    },
+    {
+      "role": "mask",
+      "backend": "ncnn",
+      "name": "mask_unet_s6.ncnn.param",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/mask_unet_s6.ncnn.param",
+      "size": 1932,
+      "sha256": "46ee7703f800c58a2813b7fc3a3c3a7c8fb654ef7cbee0cafeae5c132ef655b8",
+      "license": "MIT",
+      "source": "https://github.com/qwopqwop200/Aidoku",
+      "note": "Aidoku V2 Stage S6 6-channel per-block glyph segmentation U-Net (RGB, max |RGB-bg|, polygon, ROI)."
+    },
+    {
+      "role": "mask",
+      "backend": "ncnn",
+      "name": "mask_unet_s6.ncnn.bin",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/mask_unet_s6.ncnn.bin",
+      "size": 60320,
+      "sha256": "f8615d151d73523e0b114061789ca1c778488a946c8fda3ca019568b2ba17f97",
+      "license": "MIT",
+      "source": "https://github.com/qwopqwop200/Aidoku"
     },
     {
       "role": "inpainter",
       "backend": "ncnn",
-      "name": "mit_aot_fixed512.ncnn.param",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v2/mit_aot_fixed512.ncnn.param",
-      "size": 33810,
-      "sha256": "f21ef860d21a6cdf60dfb1742c08d1c0d98837bceeb2ee3fe9c2dbbeee7d32b5",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator",
-      "note": "AOT-GAN manga inpaint (m-i-t). Fully-convolutional; run at whole-page tile 768 by default."
+      "name": "aot_1024.ncnn.param",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/aot_1024.ncnn.param",
+      "size": 32992,
+      "sha256": "41214de5fe8e26e99ccc25b6aec816d309d868984ab35b6bb9115c46c5631237",
+      "license": "MIT",
+      "source": "https://huggingface.co/mayocream/aot-inpainting",
+      "note": "Aidoku V2 Stage S7 AOT-GAN 1024 whole-page aspect-preserving inpainter."
     },
     {
       "role": "inpainter",
       "backend": "ncnn",
-      "name": "mit_aot_fixed512.ncnn.bin",
-      "url": "https://github.com/joyeli/yakuyomi-engine/releases/download/models-v2/mit_aot_fixed512.ncnn.bin",
+      "name": "aot_1024.ncnn.bin",
+      "url": "https://github.com/hvboq/yomitori-engine/releases/download/models-v6/aot_1024.ncnn.bin",
       "size": 11366088,
-      "sha256": "a52db45eafc1dd2aa4ce9a339c711917fa98fefb31ce4506d4c95e8b5e3560b6",
-      "license": "GPL-3.0",
-      "source": "https://github.com/zyddnys/manga-image-translator"
+      "sha256": "1be429f884697bdf92acdcda470427f208cc93f6fe225025d270b4dc941bfb8d",
+      "license": "MIT",
+      "source": "https://huggingface.co/mayocream/aot-inpainting"
     },
     {
       "role": "charseg",
@@ -86,7 +138,7 @@
       "sha256": "b0ed82b88d574b2a36d15cbcb39959091258d341c6d3528199bef06a8bea16cc",
       "license": "AGPL-3.0 (Ultralytics); weights trained on MangaSeg/Manga109-s — research/non-commercial, see note",
       "source": "https://huggingface.co/anonimkaq4/manga-page-element-segmentation",
-      "note": "YOLO11-seg (Ultralytics, AGPL-3.0) for manga page elements; weights from the Hugging Face model card anonimkaq4/manga-page-element-segmentation (license: other; trained on MangaSeg / Manga109-s annotations). Attribution required by the model card: \"Copyrighted by Minshan Xie\"; cite the CVPR 2025 MangaSeg paper. The card asks redistributors and commercial users to confirm the MangaSeg, Manga109-s and Ultralytics licenses themselves. Redistributed here for research/non-commercial use only, as a convenience for auto-download; will be removed on rights-holder request; users may supply their own weights (bring-your-own-model). Our own NCNN conversion (ultralytics format=ncnn, fp16, parity/export_yoloseg_ncnn.py). Night-reading only (character mask); the translation pipeline does not use it. Union with cartoonseg is the shipped recipe; yolo alone also works (guard-box violations 18 -> 27 on the fixture set)."
+      "note": "YOLO11-seg for NightRead character segmentation; optional and independent of translation readiness."
     },
     {
       "role": "charseg",
@@ -107,7 +159,7 @@
       "sha256": "e259a57af1dba1149d07fe5f1d096548a78126a695f6708e8217e6a7284b6266",
       "license": "unspecified (upstream repo has no license file); trained on Manga109 — research/non-commercial, see note",
       "source": "https://huggingface.co/Jakaline/CartoonSegmentationOnnx",
-      "note": "CartoonSegmentation (RTMDet-Ins) instance segmentation of characters; ONNX weights from Hugging Face Jakaline/CartoonSegmentationOnnx, our own NCNN conversion (pnnx, fp16, parity/export_cseg_ncnn.py). The upstream repo CartoonSegmentation/CartoonSegmentation has no LICENSE file and its README states no license; training data includes Manga109. Redistributed here for research/non-commercial use only, as a convenience for auto-download, with attribution to the CartoonSegmentation authors; will be removed on rights-holder request; users may supply their own weights (bring-your-own-model). Night-reading only (character mask); optional second segmenter, unioned with manga_seg_s."
+      "note": "CartoonSegmentation (RTMDet-Ins) for NightRead character segmentation; optional second segmenter."
     },
     {
       "role": "charseg",

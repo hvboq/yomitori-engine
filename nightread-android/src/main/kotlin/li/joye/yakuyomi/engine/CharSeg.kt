@@ -1,7 +1,8 @@
 package li.joye.yakuyomi.engine
 
 import android.graphics.Bitmap
-import android.util.Log
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.withLock
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
@@ -20,14 +21,12 @@ interface CharSegmenter : AutoCloseable {
 
     /**
      * 暖機：對 64×64 空白圖 segment 一次，讓 NCNN net 的首次 lazy 初始化在單緒做完（對照 [Detector.warmUp]）。
-     * 之後才允許從並發的 coroutine 呼叫——多頁同時打進未初始化的 net 會原生 crash。失敗只記 log（暖機不是正式推論）。
+     * 之後才允許從並發的 coroutine 呼叫——多頁同時打進未初始化的 net 會原生 crash。
      */
     fun warmUp() {
         val blank = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         try {
             segment(blank)
-        } catch (t: Throwable) {
-            Log.w("CharSegmenter", "人物分割暖機失敗：${t.message}")
         } finally {
             blank.recycle()
         }
@@ -74,7 +73,9 @@ class CsegSegmenter(
     private val flavor: NcnnFlavor = NcnnFlavor.DEFAULT,
 ) : CharSegmenter {
 
+    @Volatile
     private var handle: Long = 0L
+    private val handleLock = ReentrantReadWriteLock()
 
     init {
         check(NcnnBackend.available) { "NCNN 原生庫未載入，無法做人物分割" }
@@ -95,18 +96,24 @@ class CsegSegmenter(
         val h = page.height
         val pre = csegPreprocessAnalysis(input)
         val outs = CsegPost.allocOutputs()
-        val rc = NcnnBackend.extract(
-            handle, pre.chw, CsegPost.SIZE, CsegPost.SIZE, 3, CsegPost.OUT_NAMES, outs,
-            flavor,
-        )
+        val rc = handleLock.readLock().withLock {
+            val hnd = handle
+            check(hnd != 0L) { "CsegSegmenter 已關閉" }
+            NcnnBackend.extract(
+                hnd, pre.chw, CsegPost.SIZE, CsegPost.SIZE, 3, CsegPost.OUT_NAMES, outs,
+                flavor,
+            )
+        }
         check(rc == 0) { "NCNN 人物分割推論失敗 rc=$rc" }
         return CsegPost.unionMask(outs, pre.nw, pre.nh, w, h)
     }
 
     override fun close() {
-        if (handle != 0L) {
-            NcnnBackend.releaseNet(handle)
+        handleLock.writeLock().withLock {
+            val hnd = handle
+            if (hnd == 0L) return
             handle = 0L
+            NcnnBackend.releaseNet(hnd)
         }
     }
 }
@@ -154,8 +161,8 @@ object CsegPost {
      */
     fun preprocess(px: IntArray, w: Int, h: Int, size: Int = SIZE): Pre {
         val s = size.toDouble() / max(w, h)
-        val nw = (w * s).roundToInt()
-        val nh = (h * s).roundToInt()
+        val nw = max(1, (w * s).roundToInt())
+        val nh = max(1, (h * s).roundToInt())
         val chw = FloatArray(3 * size * size)
         val plane = size * size
         for (c in 0 until 3) chw.fill((PAD - MEAN[c]) / STD[c], c * plane, (c + 1) * plane)
@@ -221,14 +228,22 @@ object CsegPost {
             for (row in 0 until fh) {
                 for (col in 0 until fw) {
                     val idx = row * fw + col
-                    val score = sigmoid(cls[idx])
-                    if (score <= scoreThr) continue
+                    val rawCls = cls[idx]
+                    if (!rawCls.isFinite()) continue
+                    val score = sigmoid(rawCls)
+                    if (!score.isFinite() || score <= scoreThr) continue
                     val px = (col * stride).toFloat()
                     val py = (row * stride).toFloat()
-                    val l = max(reg[idx], 0f) * stride
-                    val t = max(reg[hw + idx], 0f) * stride
-                    val r = max(reg[2 * hw + idx], 0f) * stride
-                    val b = max(reg[3 * hw + idx], 0f) * stride
+                    val rl = reg[idx]
+                    val rt = reg[hw + idx]
+                    val rr = reg[2 * hw + idx]
+                    val rb = reg[3 * hw + idx]
+                    if (!rl.isFinite() || !rt.isFinite() || !rr.isFinite() || !rb.isFinite()) continue
+                    val l = max(rl, 0f) * stride
+                    val t = max(rt, 0f) * stride
+                    val r = max(rr, 0f) * stride
+                    val b = max(rb, 0f) * stride
+                    if (!l.isFinite() || !t.isFinite() || !r.isFinite() || !b.isFinite()) continue
                     cand.add(
                         Det(
                             (px - l).coerceIn(0f, size.toFloat()), (py - t).coerceIn(0f, size.toFloat()),
@@ -354,7 +369,7 @@ object CsegPost {
         val u = BooleanArray(size * size)
         var any = false
         for (d in dets) {
-            if (d.score <= PIPELINE_SCORE) continue
+            if (!d.score.isFinite() || d.score <= PIPELINE_SCORE) continue
             val m = maskOf(d, outs, size)
             for (i in u.indices) if (m[i] > MASK_THR) u[i] = true
             any = true
@@ -391,7 +406,9 @@ class YoloSegSegmenter(
     private val flavor: NcnnFlavor = NcnnFlavor.DEFAULT,
 ) : CharSegmenter {
 
+    @Volatile
     private var handle: Long = 0L
+    private val handleLock = ReentrantReadWriteLock()
 
     init {
         check(NcnnBackend.available) { "NCNN 原生庫未載入，無法做人物分割" }
@@ -412,18 +429,24 @@ class YoloSegSegmenter(
         val h = page.height
         val pre = yoloPreprocessAnalysis(input)
         val outs = YoloSegPost.allocOutputs()
-        val rc = NcnnBackend.extract(
-            handle, pre.chw, YoloSegPost.SIZE, YoloSegPost.SIZE, 3, YoloSegPost.OUT_NAMES, outs,
-            flavor,
-        )
+        val rc = handleLock.readLock().withLock {
+            val hnd = handle
+            check(hnd != 0L) { "YoloSegSegmenter 已關閉" }
+            NcnnBackend.extract(
+                hnd, pre.chw, YoloSegPost.SIZE, YoloSegPost.SIZE, 3, YoloSegPost.OUT_NAMES, outs,
+                flavor,
+            )
+        }
         check(rc == 0) { "NCNN yoloseg 推論失敗 rc=$rc" }
         return YoloSegPost.unionMask(outs[0], outs[1], pre, w, h)
     }
 
     override fun close() {
-        if (handle != 0L) {
-            NcnnBackend.releaseNet(handle)
+        handleLock.writeLock().withLock {
+            val hnd = handle
+            if (hnd == 0L) return
             handle = 0L
+            NcnnBackend.releaseNet(hnd)
         }
     }
 }
@@ -464,8 +487,8 @@ object YoloSegPost {
 
     fun preprocess(px: IntArray, w: Int, h: Int): Pre {
         val r = min(SIZE.toDouble() / h, SIZE.toDouble() / w)
-        val nh = (h * r).roundToInt()
-        val nw = (w * r).roundToInt()
+        val nh = max(1, (h * r).roundToInt())
+        val nw = max(1, (w * r).roundToInt())
         val top = (SIZE - nh) / 2
         val left = (SIZE - nw) / 2
         val plane = SIZE * SIZE

@@ -11,6 +11,13 @@ import java.util.concurrent.CancellationException
  */
 @InternalEngineApi
 class OcrSelectionDiagnostics(val maxLines: Int = 128, val maxEvents: Int = 4096) {
+    private var inputGeometryEnabled = false
+
+    /** Preserve the ordinary constructor and require a separate, explicit geometry opt-in. */
+    constructor(maxLines: Int, maxEvents: Int, captureInputGeometry: Boolean) : this(maxLines, maxEvents) {
+        inputGeometryEnabled = captureInputGeometry
+    }
+
     init {
         require(maxLines in 1..4096)
         require(maxEvents in 1..65536)
@@ -21,10 +28,26 @@ class OcrSelectionDiagnostics(val maxLines: Int = 128, val maxEvents: Int = 4096
     enum class StemEvaluation { NOT_EVALUATED, ABSENT, PRESENT }
 
     /**
+     * Original recognize-input geometry, before crop expansion or sorting. Coordinates are the
+     * ordered x/y Float raw bits of exactly four input points; this is not an OCR confidence score.
+     * No source list, TextLine or mutable array is retained.
+     */
+    class InputGeometry internal constructor(orderedQuadFloatBits: List<Int>, val detectorScoreBits: Int) {
+        val orderedQuadFloatBits: List<Int>
+
+        init {
+            require(orderedQuadFloatBits.size == 8)
+            this.orderedQuadFloatBits = Collections.unmodifiableList(ArrayList(orderedQuadFloatBits))
+        }
+    }
+
+    /**
      * Indices are call ordinal 1-based, line/attempt 0-based; -1 means outside a line/attempt.
      * INFER text/probability are the unchanged private infer result, before selection/correction.
      * Native counters are line-cumulative entries/returns of that existing inference boundary.
      * CROP quad SHA uses expanded, sorted warp coordinates, not the original removal geometry.
+     * Optional LINE_END inputGeometry uses original ordered coordinates; direction is the final
+     * line direction. The line index is local to this recognize call, including resume subsets.
      */
     data class Event(
         val callOrdinal: Long,
@@ -58,6 +81,7 @@ class OcrSelectionDiagnostics(val maxLines: Int = 128, val maxEvents: Int = 4096
         val nativeCallsStarted: Long? = null,
         val nativeCallsCompleted: Long? = null,
         val errorClass: String? = null,
+        val inputGeometry: InputGeometry? = null,
     )
 
     data class Snapshot(
@@ -164,6 +188,8 @@ class OcrSelectionDiagnostics(val maxLines: Int = 128, val maxEvents: Int = 4096
     }
 
     internal class LineTrace(private val owner: OcrSelectionDiagnostics, val ordinal: Long, val index: Int) {
+        private var inputGeometry: InputGeometry? = null
+
         var attemptIndex = -1
             private set
         var contextCalls = 0
@@ -177,12 +203,38 @@ class OcrSelectionDiagnostics(val maxLines: Int = 128, val maxEvents: Int = 4096
         var nativeCallsCompleted = 0L
             private set
 
-        fun startAttempt(pad: Int, bicubic: Boolean) {
+        /** Called once before OCR mutates the line; disabled/full recording never reads the quad. */
+        fun captureInputGeometry(quad: List<Pt>, detectorScore: Float) {
+            if (!owner.inputGeometryEnabled) return
+            inputGeometry = owner.capture {
+                require(quad.size == 4)
+                val bits = ArrayList<Int>(8)
+                for (point in quad) {
+                    bits.add(point.x.toRawBits())
+                    bits.add(point.y.toRawBits())
+                }
+                InputGeometry(bits, detectorScore.toRawBits())
+            }
+        }
+
+        fun startAttempt(pad: Int, bicubic: Boolean) = beginAttempt(pad, bicubic, null)
+
+        fun startSlantedReverseAttempt(pad: Int) = beginAttempt(pad, true, "slanted-reverse")
+
+        fun startAxisAwareAttempt(readingPad: Int) = beginAttempt(readingPad, true, "axis-aware-crop")
+
+        fun startOrthogonalAttempt(pad: Int) = beginAttempt(pad, true, "orthogonal-orientation")
+
+        fun startSiblingDeoverlapAttempt(pad: Int) = beginAttempt(pad, true, "sibling-deoverlap")
+
+        fun startInvertedAttempt(pad: Int) = beginAttempt(pad, true, "inverted-source-rgb")
+
+        private fun beginAttempt(pad: Int, bicubic: Boolean, reason: String?) {
             attemptIndex++
             contextCalls = 0
             firstMargin = null
             stemEvaluation = StemEvaluation.NOT_EVALUATED
-            record { event(EventType.ATTEMPT_START, stripPad = pad, bicubic = bicubic) }
+            record { event(EventType.ATTEMPT_START, reason = reason, stripPad = pad, bicubic = bicubic) }
         }
 
         fun contextRole(margin: Int): InferRole {
@@ -234,6 +286,7 @@ class OcrSelectionDiagnostics(val maxLines: Int = 128, val maxEvents: Int = 4096
             stripHeight, requestedMargin, actualMargin, selectedMargin, stemEvaluation, text, probabilityBits,
             inputWidth, inputHeight, chwSha256, quadSha256, bodyMode, bodyEnd, originalText, bodyText,
             correctedText, accepted, intentionallyKept, nativeCallsStarted, nativeCallsCompleted, errorClass,
+            if (type == EventType.LINE_END) inputGeometry else null,
         )
     }
 

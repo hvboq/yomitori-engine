@@ -75,7 +75,9 @@ object Grouping {
         }
         for (i in 0 until n) {
             for (j in i + 1 until n) {
-                if (canMerge(q[i], q[j])) parent[find(i)] = find(j)
+                val left = find(i)
+                val right = find(j)
+                if (left != right && canMerge(q[i], q[j])) parent[left] = right
             }
         }
         val comps = LinkedHashMap<Int, MutableList<Int>>()
@@ -83,17 +85,31 @@ object Grouping {
 
         // step 2：每個連通塊跑 MST 分裂
         val regionIdx = ArrayList<List<Int>>()
-        for (comp in comps.values) regionIdx.addAll(splitTextRegion(q, comp))
+        for (comp in comps.values) {
+            val pending = ArrayDeque<Pair<List<Int>, List<Edge>>>()
+            pending.addLast(comp to minimumSpanningTree(q, comp))
+            while (pending.isNotEmpty()) {
+                val (members, tree) = pending.removeLast()
+                splitTextRegion(q, members, tree, regionIdx, pending)
+            }
+        }
 
         // step 3：每區內排閱讀序、定方向、算傾斜角 + 去傾斜框
         return regionIdx.map { members ->
             val dir = majorityDir(q, members)
-            val ordered = if (dir == "h") {
-                members.sortedBy { q[it].centroid.y }            // 橫書：上→下
-            } else {
-                members.sortedByDescending { q[it].centroid.x }  // 直書：右→左
-            }
             val angle = regionAngle(q, members)
+            val radians = Math.toRadians(angle.toDouble())
+            val sine = sin(radians)
+            val cosine = cos(radians)
+            val ordered = if (dir == "h") {
+                // Compare rows perpendicular to the text baseline, even when their left edges are staggered.
+                members.sortedBy {
+                    val center = q[it].centroid
+                    cosine * center.y - sine * center.x
+                }
+            } else {
+                orderVerticalColumns(q, members, cosine, sine)
+            }
             val pts = members.flatMap { q[it].pts }
             val cx = pts.map { it.x }.average().toFloat()
             val cy = pts.map { it.y }.average().toFloat()
@@ -101,6 +117,135 @@ object Grouping {
             TextRegion(ordered.map { lines[it] }, dir, angle, cx, cy, bw, bh)
         }
     }
+
+    private data class VerticalFragment(
+        val index: Int,
+        val left: Double,
+        val right: Double,
+        val top: Double,
+        val bottom: Double,
+    ) {
+        val centerX: Double get() = (left + right) / 2
+
+        fun canShareColumn(other: VerticalFragment): Boolean {
+            val width = max(right - left, other.right - other.left)
+            val overlap = min(right, other.right) - max(left, other.left)
+            // Require at least half of both widths to overlap, with separated vertical spans.
+            return width > 0 && overlap * 2 >= width &&
+                (bottom <= other.top || other.bottom <= top)
+        }
+    }
+
+    private fun orderVerticalColumns(
+        quads: List<GQuad>,
+        members: List<Int>,
+        cosine: Double,
+        sine: Double,
+    ): List<Int> {
+        if (members.size < 2) return members
+        val fragments = members.map { index ->
+            val points = quads[index].pts
+            val xs = points.map { cosine * it.x + sine * it.y }
+            val ys = points.map { cosine * it.y - sine * it.x }
+            VerticalFragment(index, xs.min(), xs.max(), ys.min(), ys.max())
+        }
+        if (fragments.size >= 3) {
+            val tiers = coalesceSplitColumnTiers(partitionVerticalTiers(fragments))
+            if (tiers.size >= 2) {
+                val consecutiveOverlap = tiers.zipWithNext().all { (upper, lower) ->
+                    val upperLeft = upper.minOf { it.left }
+                    val upperRight = upper.maxOf { it.right }
+                    val lowerLeft = lower.minOf { it.left }
+                    val lowerRight = lower.maxOf { it.right }
+                    min(upperRight, lowerRight) > max(upperLeft, lowerLeft)
+                }
+                if (consecutiveOverlap) {
+                    return tiers.flatMap(::orderVerticalTier)
+                }
+            }
+        }
+        return orderVerticalTier(fragments)
+    }
+
+    private fun coalesceSplitColumnTiers(tiers: List<List<VerticalFragment>>): List<List<VerticalFragment>> {
+        if (tiers.size < 2) return tiers
+        val merged = ArrayList<List<VerticalFragment>>(tiers.size)
+        for (tier in tiers) {
+            merged += tier
+            while (merged.size >= 2 && isSingleSplitColumnContinuation(merged[merged.size - 2], merged[merged.size - 1])) {
+                val lower = merged.removeAt(merged.size - 1)
+                val upper = merged.removeAt(merged.size - 1)
+                merged += (upper + lower)
+            }
+        }
+        return merged
+    }
+
+    private fun isSingleSplitColumnContinuation(
+        upper: List<VerticalFragment>,
+        lower: List<VerticalFragment>,
+    ): Boolean {
+        val upperCols = groupVerticalColumns(upper)
+        val lowerCols = groupVerticalColumns(lower)
+        fun fitsUniqueColumn(singleCol: List<VerticalFragment>, multiCols: List<List<VerticalFragment>>): Boolean =
+            multiCols.size >= 2 &&
+                multiCols.count { col -> singleCol.all { frag -> col.all(frag::canShareColumn) } } == 1
+        return when {
+            lowerCols.size == 1 && fitsUniqueColumn(lowerCols[0], upperCols) -> true
+            upperCols.size == 1 && fitsUniqueColumn(upperCols[0], lowerCols) -> true
+            else -> false
+        }
+    }
+
+    private fun sharesVerticalTier(a: VerticalFragment, b: VerticalFragment): Boolean {
+        val minHeight = min(a.bottom - a.top, b.bottom - b.top)
+        if (minHeight <= 0.0) return false
+        val overlap = min(a.bottom, b.bottom) - max(a.top, b.top)
+        return overlap >= minHeight * 0.25
+    }
+
+    private fun partitionVerticalTiers(fragments: List<VerticalFragment>): List<List<VerticalFragment>> {
+        val n = fragments.size
+        val visited = BooleanArray(n)
+        val tiers = ArrayList<List<VerticalFragment>>()
+        val queue = ArrayDeque<Int>()
+        for (i in 0 until n) {
+            if (visited[i]) continue
+            visited[i] = true
+            queue.addLast(i)
+            val component = ArrayList<VerticalFragment>()
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                component.add(fragments[cur])
+                for (next in 0 until n) {
+                    if (!visited[next] && sharesVerticalTier(fragments[cur], fragments[next])) {
+                        visited[next] = true
+                        queue.addLast(next)
+                    }
+                }
+            }
+            tiers.add(component)
+        }
+        tiers.sortWith(
+            compareBy<List<VerticalFragment>> { tier -> tier.minOf { it.top } }
+                .thenByDescending { tier -> tier.maxOf { it.right } },
+        )
+        return tiers
+    }
+
+    private fun groupVerticalColumns(fragments: List<VerticalFragment>): List<List<VerticalFragment>> {
+        val sorted = fragments.sortedWith(compareByDescending<VerticalFragment> { it.centerX }.thenBy { it.top })
+        val columns = mutableListOf<MutableList<VerticalFragment>>()
+        for (fragment in sorted) {
+            // A chain of small overlaps is insufficient. A fragment must fit every piece of one column.
+            val matching = columns.filter { column -> column.all(fragment::canShareColumn) }.singleOrNull()
+            if (matching == null) columns += mutableListOf(fragment) else matching += fragment
+        }
+        return columns
+    }
+
+    private fun orderVerticalTier(fragments: List<VerticalFragment>): List<Int> =
+        groupVerticalColumns(fragments).flatMap { column -> column.sortedBy { it.top }.map { it.index } }
 
     /** 區域角度＝各行角度均值-90（度，對齊 textline_merge dispatch）；<3° 視為 0。 */
     private fun regionAngle(q: List<GQuad>, members: List<Int>): Float {
@@ -110,7 +255,8 @@ object Grouping {
     }
 
     /** 把區域所有角點去傾斜（R(-angle)）後的軸對齊範圍＝文字自然座標下的框尺寸。 */
-    private fun orientedBox(pts: List<Pt>, cx: Float, cy: Float, angleDeg: Float): Pair<Float, Float> {
+    @InternalEngineApi
+    fun orientedBox(pts: List<Pt>, cx: Float, cy: Float, angleDeg: Float): Pair<Float, Float> {
         val rad = Math.toRadians(angleDeg.toDouble())
         val cos = cos(rad).toFloat()
         val sin = sin(rad).toFloat()
@@ -171,31 +317,61 @@ object Grouping {
         return false
     }
 
-    // —— MST 分裂：split_text_region ——
+    private fun minimumSpanningTree(q: List<GQuad>, idx: List<Int>): List<Edge> {
+        if (idx.size <= 2) return emptyList()
+        val used = BooleanArray(idx.size)
+        val weights = FloatArray(idx.size)
+        val keys = LongArray(idx.size) { Long.MAX_VALUE }
+        val mst = ArrayList<Edge>(idx.size - 1)
+        var current = 0
+        repeat(idx.size - 1) {
+            used[current] = true
+            var next = -1
+            for (candidate in idx.indices) {
+                if (used[candidate]) continue
+                val u = min(idx[current], idx[candidate])
+                val v = max(idx[current], idx[candidate])
+                // Stable Kruskal ties followed the original nested (u, v) iteration.
+                val key = (u.toLong() shl 32) or v.toLong()
+                val weight = q[u].distance(q[v])
+                val order = weight.compareTo(weights[candidate])
+                if (keys[candidate] == Long.MAX_VALUE || order < 0 || (order == 0 && key < keys[candidate])) {
+                    weights[candidate] = weight
+                    keys[candidate] = key
+                }
+                if (next < 0 || weights[candidate].compareTo(weights[next]) < 0 ||
+                    (weights[candidate].compareTo(weights[next]) == 0 && keys[candidate] < keys[next])
+                ) {
+                    next = candidate
+                }
+            }
+            mst.add(Edge((keys[next] ushr 32).toInt(), keys[next].toInt(), weights[next]))
+            current = next
+        }
+        mst.sortWith(compareByDescending<Edge> { it.w }.thenBy { it.u }.thenBy { it.v })
+        return mst
+    }
+
     private fun splitTextRegion(
-        q: List<GQuad>, idx: List<Int>, gamma: Float = 0.5f, sigma: Float = 2f,
-    ): List<List<Int>> {
-        if (idx.size == 1) return listOf(idx)
+        q: List<GQuad>,
+        idx: List<Int>,
+        mst: List<Edge>,
+        result: MutableList<List<Int>>,
+        pending: ArrayDeque<Pair<List<Int>, List<Edge>>>,
+        gamma: Float = 0.5f,
+        sigma: Float = 2f,
+    ) {
+        if (idx.size == 1) {
+            result.add(idx)
+            return
+        }
         if (idx.size == 2) {
             val fs = max(q[idx[0]].fontSize, q[idx[1]].fontSize)
             val close = q[idx[0]].distance(q[idx[1]]) < (1f + gamma) * fs
             val sameAngle = abs(q[idx[0]].angle - q[idx[1]].angle) < 0.2f * PI.toFloat()
-            return if (close && sameAngle) listOf(idx) else listOf(listOf(idx[0]), listOf(idx[1]))
+            if (close && sameAngle) result.add(idx) else idx.forEach { result.add(listOf(it)) }
+            return
         }
-        // 完全圖 → Kruskal MST
-        val edges = ArrayList<Edge>()
-        for (a in idx.indices) for (b in a + 1 until idx.size) {
-            edges.add(Edge(idx[a], idx[b], q[idx[a]].distance(q[idx[b]])))
-        }
-        edges.sortBy { it.w }
-        val par = HashMap<Int, Int>().apply { idx.forEach { put(it, it) } }
-        fun find(x: Int): Int { var r = x; while (par[r] != r) r = par[r]!!; return r }
-        val mst = ArrayList<Edge>()
-        for (e in edges) {
-            val ra = find(e.u); val rb = find(e.v)
-            if (ra != rb) { par[ra] = rb; mst.add(e); if (mst.size == idx.size - 1) break }
-        }
-        mst.sortByDescending { it.w }
         val distances = mst.map { it.w }
         val fontsize = idx.map { q[it].fontSize }.average().toFloat()
         val mean = distances.average().toFloat()
@@ -206,16 +382,20 @@ object Grouping {
         val maxCentroidAlignment = min(abs(b1.centroid.x - b2.centroid.x), abs(b1.centroid.y - b2.centroid.y))
         val keep = (distances[0] <= mean + std * sigma || distances[0] <= fontsize * (1f + gamma)) &&
             (std < stdThreshold || (maxPolyDistance == 0f && maxCentroidAlignment < 5f))
-        if (keep) return listOf(idx)
+        if (keep) {
+            result.add(idx)
+            return
+        }
         // 切掉最大邊（mst[0]）→ 其餘 MST 邊的連通塊 → 遞迴
         val par2 = HashMap<Int, Int>().apply { idx.forEach { put(it, it) } }
         fun find2(x: Int): Int { var r = x; while (par2[r] != r) r = par2[r]!!; return r }
         for (k in 1 until mst.size) { par2[find2(mst[k].u)] = find2(mst[k].v) }
         val sub = LinkedHashMap<Int, MutableList<Int>>()
         for (i in idx) sub.getOrPut(find2(i)) { mutableListOf() }.add(i)
-        val ans = ArrayList<List<Int>>()
-        for (c in sub.values) ans.addAll(splitTextRegion(q, c, gamma, sigma))
-        return ans
+        val trees = mst.drop(1).groupBy { find2(it.u) }
+        for ((root, members) in sub.entries.reversed()) {
+            pending.addLast(members to trees[root].orEmpty())
+        }
     }
 
     private fun majorityDir(q: List<GQuad>, members: List<Int>): String {
@@ -296,6 +476,9 @@ private class GQuad(val line: TextLine) {
 
     /** distance_impl（assigned_direction=None → v 模式）：依頂/底邊較近者取對應角點距離。 */
     fun distance(other: GQuad, rho: Float = 0.5f): Float {
+        if (pts[0].x - other.pts[0].x == pts[2].x - other.pts[2].x &&
+            pts[0].y - other.pts[0].y == pts[2].y - other.pts[2].y
+        ) return ptDist(pts[0], other.pts[0])
         val fs = max(fontSize, other.fontSize)
         val a1 = Geometry.polyArea(Geometry.convexHull(listOf(pts[0], pts[1], other.pts[0], other.pts[1]))) / fs
         val a2 = Geometry.polyArea(Geometry.convexHull(listOf(pts[2], pts[3], other.pts[2], other.pts[3]))) / fs

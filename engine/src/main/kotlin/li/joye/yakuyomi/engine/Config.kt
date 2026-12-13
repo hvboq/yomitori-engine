@@ -41,7 +41,7 @@ data class OcrConfig(
     val textHeight: Int = 48,         // 48px CTC
     val minTextLength: Int = 0,       // config.ocr.min_text_length
     val ignoreBubble: Int = 0,        // 〔設定〕config.ocr.ignore_bubble：1–50 開啟，跳過彩色/非氣泡 SFX 類文字（預設 0＝關）
-    val minProb: Float = 0.5f,        // config.ocr.prob：OCR 平均信心 < 此值就丟（剃除低信心誤讀；m-i-t 預設 0.5）
+    val minProb: Float = 0.3f,        // Aidoku V2 S3 recognitionMinimumConfidence = 0.30
     // OCR 裁切前把偵測 quad 四邊各外擴 N px（RotRect.expand；只動 OCR 裁切、**不動偵測框** ⇒ 去字遮罩走 seg 筆畫不受影響）。
     // 病根：偵測框太瘦把字切掉 → 48px CTC 空讀（model_48px_ctc 對 0 字元框在 prob 門檻前就丟）→ 該區被 Pipeline 的
     // textRegions filter 濾掉 → 留原文不翻＝使用者看到的「漏氣泡」。桌面 16 頁實測：pad=4 讀出 345→398(+15%)、框數不變、
@@ -134,10 +134,9 @@ data class InpainterConfig(
     //   aot（預設）＝「AI 去字」：充分 RGB/空間證據的平色背景只填現有遮罩，避免幻覺色塊；不確定區才用 AOT-GAN。
     //   AOT 整頁縮到 [tileSize]，只貼回不確定區的遮罩；全頁皆可靠平色時略過該次推論（模型仍載入/暖機）。
     val method: String = "aot",
-    val tileSize: Int = 768,          // 整頁 AOT 去字解析度。AOT 全卷積·任意尺寸；768＝畫質/記憶體/藏在翻譯下的甜蜜點（真機 A/B 定案：512 忙碌區糊、1024 記憶體 2× 且貼翻譯天花板）。
-    // 去字遮罩膨脹（半徑 = maskDilate/2）。★關鍵：漫畫在臉/頭髮上的字會描一圈白邊；遮罩太薄只蓋黑筆畫、
-    // 白邊留在外面 → 去字後殘白塊。加厚到半徑~12 吞掉白邊後，AOT 周圍 context 全變底圖 → 重建乾淨（桌面 inpaint_dev DIL=12 實證 ≈ MIT）。
-    val maskDilate: Float = 24f,      // 半徑 12px：吞掉文字白邊（之前 7=半徑4 會殘白塊）
+    val tileSize: Int = 1024,         // Aidoku V2 AOT-1024 whole-page aspect-preserving fit resolution
+    // 去字遮罩膨脹（半徑 = maskDilate/2）。Aidoku V2 S6 precision Mask U-Net uses radius ~ 6px (maskDilate = 12f).
+    val maskDilate: Float = 12f,      // 半徑 6px：搭配 S6 Mask U-Net 精準筆畫分割
     val bboxPad: Int = 16,            // 去字 allow 用區域 bbox 矩形外擴 px：涵蓋貼 bbox 邊界的假名（行框太緊會漏）
 )
 

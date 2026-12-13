@@ -15,11 +15,17 @@ data class TranslationContext(val semanticFingerprint: String) {
 
     companion object {
         /** Hash the actual effective prompt, including accepted few-shot messages and language rules. */
-        fun fromTranslator(config: TranslatorConfig): TranslationContext = fingerprint(
+        fun fromTranslator(config: TranslatorConfig): TranslationContext =
+            fromOptions(config, TranslationPromptOptions.EMPTY)
+
+        internal fun fromOptions(
+            config: TranslatorConfig,
+            options: TranslationPromptOptions,
+        ): TranslationContext = fingerprint(
             // Bump when request/response ownership or postprocessing semantics change independently
             // of the prompt. Prompt edits themselves automatically change the digest below.
             listOf("page-translation-exact-ids-v1") +
-                TranslationPrompt.messages(emptyList(), config).flatMap { listOf(it.role, it.content) },
+                TranslationPrompt.messages(emptyList(), config, options).flatMap { listOf(it.role, it.content) },
         )
 
         /**
@@ -32,7 +38,8 @@ data class TranslationContext(val semanticFingerprint: String) {
             horizontalCropPolicy: HorizontalOcrCropPolicy = HorizontalOcrCropPolicy.UNIFORM,
         ): TranslationContext {
             val fields = listOf(
-                "ocr-intentional-filter-v1", AnalysisRgb.POLICY_ID,
+                "ocr-intentional-filter-v1",
+                AnalysisRgb.POLICY_ID,
                 ignoreBubble.takeIf { it in 1..50 }?.toString() ?: "0",
             )
             val contextFields = when (horizontalContextPolicy) {
@@ -51,28 +58,41 @@ data class TranslationContext(val semanticFingerprint: String) {
             )
         }
 
+        private const val DEFAULT_FURIGANA_BBOX_PAD = 16
+
         /** Use actual components, not the potentially different configuration used to assemble them. */
+        @JvmOverloads
         fun forPipeline(
             translator: TranslationContext?,
             intentionalFilter: TranslationContext?,
             filterText: String?,
+            furiganaBboxPad: Int = DEFAULT_FURIGANA_BBOX_PAD,
         ): TranslationContext? {
             if (translator == null || intentionalFilter == null) return null
-            return fingerprint(
-                listOf(
-                    "pipeline-target-selection-v1",
-                    AnalysisRgb.POLICY_ID,
-                    // Fresh original-source white analysis can join columns into one complete source.
-                    // Old pending IDs/targets must restart from the preserved original in the app.
-                    "vertical-balloon-grouping-white-analysis-enclosure-v2",
-                    translator.semanticFingerprint,
-                    intentionalFilter.semanticFingerprint,
-                    // TextFilter's blank/numeric/source-equality rules are covered by this version.
-                    "text-filter-v1",
-                    if (filterText == null) "absent" else "present",
-                    filterText.orEmpty(),
-                ),
+            val activeFilter = filterText?.takeIf { it.isNotEmpty() }
+            val baseFields = listOf(
+                "pipeline-target-selection-v1",
+                AnalysisRgb.POLICY_ID,
+                "aidoku-v2-pipeline-v1",
+                // Fresh original-source white analysis can join columns into one complete source.
+                // Old pending IDs/targets must restart from the preserved original in the app.
+                "vertical-balloon-grouping-white-analysis-enclosure-v2",
+                "horizontal-caption-local-reading-order-v1",
+                "vertical-column-local-reading-order-v1",
+                "furigana-suppression-and-polarity-split-v3",
+                translator.semanticFingerprint,
+                intentionalFilter.semanticFingerprint,
+                // TextFilter's blank/numeric/source-equality rules are covered by this version.
+                "text-filter-v1",
+                if (activeFilter == null) "absent" else "present",
+                activeFilter.orEmpty(),
             )
+            val fields = if (furiganaBboxPad == DEFAULT_FURIGANA_BBOX_PAD) {
+                baseFields
+            } else {
+                baseFields + "furigana-bbox-pad=$furiganaBboxPad"
+            }
+            return fingerprint(fields)
         }
 
         private fun fingerprint(fields: List<String>): TranslationContext {

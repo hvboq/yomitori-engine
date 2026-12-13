@@ -64,7 +64,7 @@ private fun horizontalDiagnosticCropCandidate(
 }
 
 /** A clamped candidate must remain a finite, strictly convex four-corner crop. */
-private fun nondegenerateCropQuad(quad: List<Pt>): Boolean {
+internal fun nondegenerateCropQuad(quad: List<Pt>): Boolean {
     if (quad.size != 4 || quad.any { !it.x.isFinite() || !it.y.isFinite() }) return false
     var sign = 0
     for (index in quad.indices) {

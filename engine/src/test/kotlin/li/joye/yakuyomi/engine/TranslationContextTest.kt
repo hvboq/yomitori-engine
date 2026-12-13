@@ -1,7 +1,6 @@
 package li.joye.yakuyomi.engine
 
-import java.nio.ByteBuffer
-import java.security.MessageDigest
+import li.joye.yakuyomi.engine.promptoptions.fromTranslator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -9,8 +8,60 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 class TranslationContextTest {
+    @Test fun defaultAndKoreanHistoricalFingerprintsRemainStable() {
+        val korean = TranslatorConfig(toLangName = "Korean", sampleSource = "", sampleTarget = "")
+        val appKorean = korean.copy(
+            sampleSource = "<|1|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていきます。\n" +
+                "<|2|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていってください。",
+            sampleTarget = "<|1|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가겠습니다.\n" +
+                "<|2|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가세요.",
+        )
+        val historical = listOf(
+            TranslatorConfig() to "79b5a1009ec44aaeaa7d0d713c44ba033446eb50d13aaaace26712cfd825288a",
+            korean to "7a5cb157449a264503f7209495832d26416058e2bb71cfd1be414db3ff5f51d9",
+            appKorean to "5b3726dfe7b7e1476c72bdb43d3f32de8fd45594e67c1333b0ab82a90a4389f4",
+        )
+        for ((config, expected) in historical) {
+            assertEquals(expected, TranslationContext.fromTranslator(config).semanticFingerprint)
+            assertEquals(
+                expected,
+                TranslationContext.fromTranslator(config, TranslationPromptOptions.EMPTY).semanticFingerprint,
+            )
+        }
+    }
+
+    @Test fun effectiveOptionsHashExactWireMessages() {
+        val config = TranslatorConfig(toLangName = "English", sampleSource = "", sampleTarget = "")
+        assertEquals(
+            "f70df424da5efadfe7af71cb7755bd575df31d154aff03a209459383e93fc578",
+            TranslationContext.fromTranslator(config, TranslationPromptOptions.EMPTY).semanticFingerprint,
+        )
+        val variants = listOf(
+            GlossaryEntry("A", "target"),
+            GlossaryEntry("a", "target"),
+            GlossaryEntry("A", "different"),
+            GlossaryEntry("A", "target", "note"),
+        ).map { TranslationPromptOptions(listOf(it)) } + TranslationPromptOptions(styleNote = "style")
+        val hashes = variants.map { options ->
+            val messages = TranslationPrompt.messages(emptyList(), config, options)
+            val actual = TranslationContext.fromTranslator(config, options)
+            assertEquals(
+                historicalContext(
+                    listOf("page-translation-exact-ids-v1") + messages.flatMap {
+                        listOf(it.role, it.content)
+                    },
+                ),
+                actual,
+            )
+            actual
+        }
+        assertEquals(variants.size, hashes.distinct().size)
+    }
+
     @Test fun routingAndSamplingChangesKeepTheEffectiveTranslationContract() {
         val cfg = koreanConfig()
         val expected = TranslationContext.fromTranslator(cfg)
@@ -31,6 +82,44 @@ class TranslationContextTest {
         val expected = TranslationContext.fromTranslator(cfg)
         assertNotEquals(expected, TranslationContext.fromTranslator(cfg.copy(fromLangName = "English")))
         assertNotEquals(expected, TranslationContext.fromTranslator(cfg.copy(toLangName = "Chinese")))
+    }
+
+    @Test fun preTextContentPolicyPromptCannotReuseSavedTargets() {
+        val cfg = koreanConfig().copy(provider = "synthetic", model = "synthetic-model", apiBase = "")
+        // Captured from the preceding actual Japanese-to-Korean prompt with empty examples.
+        val previous = TranslationContext("f0081c1482e0c62011ac402e797a29e1b09145f7e0f14f912fae88a7b21ffe48")
+        val current = TranslationContext.fromTranslator(cfg)
+        assertNotEquals(previous, current)
+        val ocr = TranslationContext.forOcrPolicy(0)
+        assertNotEquals(
+            TranslationContext.forPipeline(previous, ocr, null),
+            TranslationContext.forPipeline(current, ocr, null),
+        )
+    }
+
+    @Test fun preSpeechActPolicyPromptCannotReuseSavedTargets() {
+        val cfg = koreanConfig().copy(provider = "synthetic", model = "synthetic-model", apiBase = "")
+        // Captured from b99c437's actual Japanese-to-Korean prompt with empty examples.
+        val previous = TranslationContext("868c4879e7be44e4c95ad6f955a1ffd4f2db421709e55766188b4be6e6f2fcdd")
+        val current = TranslationContext.fromTranslator(cfg)
+        assertNotEquals(previous, current)
+        val ocr = TranslationContext.forOcrPolicy(0)
+        assertNotEquals(
+            TranslationContext.forPipeline(previous, ocr, null),
+            TranslationContext.forPipeline(current, ocr, null),
+        )
+    }
+
+    @Test fun preKoreanDialogueExamplePromptCannotReuseSavedTargets() {
+        // Captured from the previous Japanese-to-Korean prompt with empty examples.
+        val previous = TranslationContext("65fb8d95018e80d8cb5c642dd394ca5997974eebfcf92c8778451408ba465040")
+        val current = TranslationContext.fromTranslator(koreanConfig())
+        assertNotEquals(previous, current)
+        val ocr = TranslationContext.forOcrPolicy(0)
+        assertNotEquals(
+            TranslationContext.forPipeline(previous, ocr, null),
+            TranslationContext.forPipeline(current, ocr, null),
+        )
     }
 
     @Test fun languageWhitespaceIsCanonicalizedExactlyAsThePromptUsesIt() {
@@ -81,7 +170,10 @@ class TranslationContextTest {
     @Test fun suppressedBuiltInChineseExamplesDoNotCauseAnUnnecessaryRestart() {
         val cfg = TranslatorConfig(toLangName = "Korean")
         val withoutExample = cfg.copy(sampleSource = "", sampleTarget = "")
-        assertEquals(TranslationPrompt.messages(emptyList(), cfg), TranslationPrompt.messages(emptyList(), withoutExample))
+        assertEquals(
+            TranslationPrompt.messages(emptyList(), cfg),
+            TranslationPrompt.messages(emptyList(), withoutExample),
+        )
         assertEquals(TranslationContext.fromTranslator(cfg), TranslationContext.fromTranslator(withoutExample))
     }
 
@@ -124,7 +216,11 @@ class TranslationContextTest {
             override suspend fun translate(queries: List<String>): List<String> = queries
         }
         assertNull(unknown.translationContext)
-        assertNull(LlmTranslator(apiKey = "synthetic-key", cfg = koreanConfig(), postProcess = { it }).translationContext)
+        assertNull(
+            LlmTranslator(apiKey = "synthetic-key", cfg = koreanConfig(), postProcess = {
+                it
+            }).translationContext,
+        )
     }
 
     @Test fun promptFieldBoundariesDoNotCollapseAdversarialValues() {
@@ -135,8 +231,12 @@ class TranslationContextTest {
         )
         for ((left, right) in pairs) {
             assertNotEquals(
-                TranslationContext.fromTranslator(koreanConfig().copy(fromLangName = left.first, toLangName = left.second)),
-                TranslationContext.fromTranslator(koreanConfig().copy(fromLangName = right.first, toLangName = right.second)),
+                TranslationContext.fromTranslator(
+                    koreanConfig().copy(fromLangName = left.first, toLangName = left.second),
+                ),
+                TranslationContext.fromTranslator(
+                    koreanConfig().copy(fromLangName = right.first, toLangName = right.second),
+                ),
             )
         }
     }
@@ -167,12 +267,21 @@ class TranslationContextTest {
         val actualTranslator = LlmTranslator(apiKey = "synthetic-key", cfg = koreanConfig()).translationContext
         val pipelineConfig = EngineConfig(translator = koreanConfig().copy(toLangName = "Chinese"))
         val actualOcrPolicy = TranslationContext.forOcrPolicy(
-            pipelineConfig.ocr.ignoreBubble, pipelineConfig.ocr.horizontalContextPolicy,
+            pipelineConfig.ocr.ignoreBubble,
+            pipelineConfig.ocr.horizontalContextPolicy,
         )
-        val combined = TranslationContext.forPipeline(actualTranslator, actualOcrPolicy, pipelineConfig.translator.filterText)
+        val combined = TranslationContext.forPipeline(
+            actualTranslator,
+            actualOcrPolicy,
+            pipelineConfig.translator.filterText,
+        )
         assertEquals(TranslationContext.forPipeline(actualTranslator, actualOcrPolicy, null), combined)
         assertNotEquals(
-            TranslationContext.forPipeline(TranslationContext.fromTranslator(pipelineConfig.translator), actualOcrPolicy, null),
+            TranslationContext.forPipeline(
+                TranslationContext.fromTranslator(pipelineConfig.translator),
+                actualOcrPolicy,
+                null,
+            ),
             combined,
         )
     }
@@ -188,11 +297,20 @@ class TranslationContextTest {
         val translator = TranslationContext.fromTranslator(koreanConfig())
         val ocr = TranslationContext.forOcrPolicy(0)
         val noFilter = TranslationContext.forPipeline(translator, ocr, null)
+        assertEquals(noFilter, TranslationContext.forPipeline(translator, ocr, ""))
         assertNotEquals(noFilter, TranslationContext.forPipeline(translator, ocr, "123"))
         assertNotEquals(
             TranslationContext.forPipeline(translator, ocr, "123"),
             TranslationContext.forPipeline(translator, ocr, "456"),
         )
+    }
+
+    @Test fun pipelineContextReflectsFuriganaBboxPadChanges() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        val ocr = TranslationContext.forOcrPolicy(0)
+        val defaultPad = TranslationContext.forPipeline(translator, ocr, null)
+        assertEquals(defaultPad, TranslationContext.forPipeline(translator, ocr, null, furiganaBboxPad = 16))
+        assertNotEquals(defaultPad, TranslationContext.forPipeline(translator, ocr, null, furiganaBboxPad = 8))
     }
 
     @Test fun recoveryInferenceAndRenderingSettingsDoNotInvalidateExistingTargets() {
@@ -211,8 +329,12 @@ class TranslationContextTest {
         val translator = TranslationContext.fromTranslator(cfg)
         val ocr = TranslationContext.forOcrPolicy(engine.ocr.ignoreBubble, engine.ocr.horizontalContextPolicy)
         val legacyFields = listOf(
-            "pipeline-target-selection-v1", translator.semanticFingerprint, ocr.semanticFingerprint,
-            "text-filter-v1", "absent", "",
+            "pipeline-target-selection-v1",
+            translator.semanticFingerprint,
+            ocr.semanticFingerprint,
+            "text-filter-v1",
+            "absent",
+            "",
         )
         val digest = MessageDigest.getInstance("SHA-256")
         legacyFields.forEach { field ->
@@ -237,12 +359,18 @@ class TranslationContextTest {
             for (filter in listOf(null, "", "123")) {
                 // Freeze the earlier contract which normalized detection/OCR but read raw alpha
                 // for balloon enclosure. Its already successful fragments cannot be reused.
-                val rawAlphaGrouping = historicalContext(listOf(
-                    "pipeline-target-selection-v1", AnalysisRgb.POLICY_ID,
-                    "vertical-balloon-grouping-original-enclosure-v1",
-                    translator.semanticFingerprint, ocr.semanticFingerprint,
-                    "text-filter-v1", if (filter == null) "absent" else "present", filter.orEmpty(),
-                ))
+                val rawAlphaGrouping = historicalContext(
+                    listOf(
+                        "pipeline-target-selection-v1",
+                        AnalysisRgb.POLICY_ID,
+                        "vertical-balloon-grouping-original-enclosure-v1",
+                        translator.semanticFingerprint,
+                        ocr.semanticFingerprint,
+                        "text-filter-v1",
+                        if (filter == null) "absent" else "present",
+                        filter.orEmpty(),
+                    ),
+                )
                 assertNotEquals(rawAlphaGrouping, TranslationContext.forPipeline(translator, ocr, filter))
             }
         }
@@ -289,10 +417,12 @@ class TranslationContextTest {
         assertEquals("29005dfe3b9bddebb2cec6fe3be51c5643a87d3d884457b1f54eb201b9a69bd6", vector)
         for (value in 0..50) {
             assertNotEquals(
-                TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.LEGACY_16), contexts[value],
+                TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.LEGACY_16),
+                contexts[value],
             )
             assertNotEquals(
-                TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.GUARDED_32), contexts[value],
+                TranslationContext.forOcrPolicy(value, HorizontalOcrContextPolicy.GUARDED_32),
+                contexts[value],
             )
         }
         for (value in listOf(Int.MIN_VALUE, -1, 51, Int.MAX_VALUE)) {
@@ -352,10 +482,14 @@ class TranslationContextTest {
             for (ignoreBubble in 0..50) {
                 val implicitUniform = TranslationContext.forOcrPolicy(ignoreBubble, policy)
                 val explicitUniform = TranslationContext.forOcrPolicy(
-                    ignoreBubble, policy, HorizontalOcrCropPolicy.UNIFORM,
+                    ignoreBubble,
+                    policy,
+                    HorizontalOcrCropPolicy.UNIFORM,
                 )
                 val diagnostic = TranslationContext.forOcrPolicy(
-                    ignoreBubble, policy, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
+                    ignoreBubble,
+                    policy,
+                    HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
                 )
                 assertEquals(implicitUniform, explicitUniform)
                 assertNotEquals(explicitUniform, diagnostic)
@@ -365,7 +499,9 @@ class TranslationContextTest {
         assertEquals(153, diagnosticContexts.toSet().size)
         val guarded32Diagnostic = (0..50).map {
             TranslationContext.forOcrPolicy(
-                it, HorizontalOcrContextPolicy.GUARDED_32, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
+                it,
+                HorizontalOcrContextPolicy.GUARDED_32,
+                HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
             ).semanticFingerprint
         }
         assertEquals("49ff8560f94d14bd4b732b74484e60369b114e6eb49099e5fe4602e130f1e3a8", guarded32Diagnostic[0])
@@ -377,7 +513,9 @@ class TranslationContextTest {
             assertEquals(
                 guarded32Diagnostic[0],
                 TranslationContext.forOcrPolicy(
-                    inactive, HorizontalOcrContextPolicy.GUARDED_32, HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
+                    inactive,
+                    HorizontalOcrContextPolicy.GUARDED_32,
+                    HorizontalOcrCropPolicy.X4_Y2_DIAGNOSTIC,
                 ).semanticFingerprint,
             )
         }
@@ -415,16 +553,51 @@ class TranslationContextTest {
                     val oldOcr = historicalContext(oldFields)
                     val newOcr = TranslationContext.forOcrPolicy(ignoreBubble, policy, crop)
                     assertNotEquals(oldOcr, newOcr)
-                    fun oldPipeline(ocr: TranslationContext) = historicalContext(listOf(
-                        "pipeline-target-selection-v1", "vertical-balloon-grouping-original-enclosure-v1",
-                        translator.semanticFingerprint, ocr.semanticFingerprint, "text-filter-v1", "absent", "",
-                    ))
+                    fun oldPipeline(ocr: TranslationContext) = historicalContext(
+                        listOf(
+                            "pipeline-target-selection-v1",
+                            "vertical-balloon-grouping-original-enclosure-v1",
+                            translator.semanticFingerprint,
+                            ocr.semanticFingerprint,
+                            "text-filter-v1",
+                            "absent",
+                            "",
+                        ),
+                    )
                     val current = TranslationContext.forPipeline(translator, newOcr, null)
                     assertNotEquals(oldPipeline(oldOcr), current)
                     // The pipeline's source interpretation also changes for a stable custom OCR
                     // context; relying only on the built-in Ocr fingerprint would miss that case.
                     assertNotEquals(oldPipeline(newOcr), current)
                 }
+            }
+        }
+    }
+
+    @Test fun preFuriganaAndPolarityRefinementPipelineContextCannotReuseSavedTargets() {
+        val translator = TranslationContext.fromTranslator(koreanConfig())
+        val ocrContexts = listOf(
+            TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.LEGACY_16),
+            TranslationContext.forOcrPolicy(0, HorizontalOcrContextPolicy.GUARDED_32),
+            TranslationContext("2".repeat(64)),
+        )
+        for (ocr in ocrContexts) {
+            for (filter in listOf(null, "", "123")) {
+                val preRefinement = historicalContext(
+                    listOf(
+                        "pipeline-target-selection-v1",
+                        AnalysisRgb.POLICY_ID,
+                        "vertical-balloon-grouping-white-analysis-enclosure-v2",
+                        "horizontal-caption-local-reading-order-v1",
+                        "vertical-column-local-reading-order-v1",
+                        translator.semanticFingerprint,
+                        ocr.semanticFingerprint,
+                        "text-filter-v1",
+                        if (filter == null) "absent" else "present",
+                        filter.orEmpty(),
+                    ),
+                )
+                assertNotEquals(preRefinement, TranslationContext.forPipeline(translator, ocr, filter))
             }
         }
     }
@@ -442,7 +615,9 @@ class TranslationContextTest {
     private fun contextFor(cfg: EngineConfig): TranslationContext? = TranslationContext.forPipeline(
         TranslationContext.fromTranslator(cfg.translator),
         TranslationContext.forOcrPolicy(
-            cfg.ocr.ignoreBubble, cfg.ocr.horizontalContextPolicy, cfg.ocr.horizontalCropPolicy,
+            cfg.ocr.ignoreBubble,
+            cfg.ocr.horizontalContextPolicy,
+            cfg.ocr.horizontalCropPolicy,
         ),
         cfg.translator.filterText,
     )

@@ -31,6 +31,14 @@ interface TranslationEngine : AutoCloseable {
     val translationContext: TranslationContext? get() = null
 
     /**
+     * Explicit current-state observation, not historical page attribution or loaded-file identity.
+     * The owner must exclude inference and close for the whole call. Unsupported implementations
+     * return null and must not be reported using a caller's declared EngineConfig instead.
+     */
+    @EngineRuntimeDiagnosticsApi
+    fun runtimeDiagnostics(): EngineRuntimeSnapshot? = null
+
+    /**
      * 翻譯單頁。不會 recycle 輸入 [page]；Translated/Partial 的 page 是另一個新 bitmap。
      * The caller owns both the returned page and analysis mask and must recycle them.
      * @param page 來源頁點陣圖（所有權仍屬呼叫端）。
@@ -55,7 +63,10 @@ interface TranslationEngine : AutoCloseable {
     /**
      * 單緒暖機：對每個原生 session（detector / OCR / 去字）各空跑一次推論，完成首次 lazy 初始化（權重預處理 / arena 配置等）。
      * **併發翻多頁前先呼叫一次**（單緒）——否則多頁同時打進「剛載好、還沒推論過」的冷 session 會撞首次初始化的 race → 原生 crash。
-     * 建構後呼叫一次即可（見 fork `TranslationEngineService.ensureEngine`）；boxfill 去字不跑其 session、故不暖它。best-effort。
+     * 建構後呼叫一次即可（見 fork `TranslationEngineService.ensureEngine`）；boxfill 去字不跑其 session、故不暖它。
+     * Normal return means every required component warm-up completed. Failed attempts must throw;
+     * the lifetime owner may handle ordinary exceptions as best-effort and keep cold inference serialized.
+     * Cancellation signals and fatal errors must reach that owner without being consumed.
      */
     fun warmUp()
 
@@ -64,4 +75,14 @@ interface TranslationEngine : AutoCloseable {
      * The instance cannot accept new work afterwards. Callers must first finish image/model operations.
      */
     override fun close()
+}
+
+interface PromptOptionsTranslationEngine : TranslationEngine {
+    fun contextForOptions(options: TranslationPromptOptions): TranslationContext?
+    suspend fun translatePageWithOptions(page: Bitmap, options: TranslationPromptOptions): PageResult
+    suspend fun resumePageWithOptions(
+        original: Bitmap,
+        analysis: PageAnalysis,
+        options: TranslationPromptOptions,
+    ): PageResult
 }

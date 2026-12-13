@@ -1,5 +1,10 @@
 package li.joye.yakuyomi.engine
 
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.InetAddress
+import java.util.Locale
+
 /**
  * LLM provider 預設表（多 provider + 自動撈模型清單）。
  *
@@ -240,13 +245,13 @@ object LlmProviders {
                 Regex("^(o\\d|codex-mini)"), temperature = false, maxTokensField = MAX_COMPLETION,
                 thinkingOff = mapOf("reasoning_effort" to "low"),
             ),
-            ParamRule(Regex("^gpt-5-pro"), temperature = false, maxTokensField = MAX_COMPLETION), // 只支援 high＝關不掉
+            ParamRule(Regex("^gpt-5(\\.\\d+)?-pro"), temperature = false, maxTokensField = MAX_COMPLETION), // 只支援 high＝關不掉
             ParamRule( // gpt-5-codex：不支援 minimal → 降到 low
                 Regex("^gpt-5-codex"), temperature = false, maxTokensField = MAX_COMPLETION,
                 thinkingOff = mapOf("reasoning_effort" to "low"),
             ),
-            ParamRule( // 初代 gpt-5 / -mini / -nano：最低檔＝minimal（沒有 none）
-                Regex("^gpt-5(-mini|-nano)?$"), temperature = false, maxTokensField = MAX_COMPLETION,
+            ParamRule( // 初代 gpt-5 / -mini / -nano（含日期快照）：最低檔＝minimal（沒有 none）
+                Regex("^gpt-5(-mini|-nano)?(-\\d{4}-\\d{2}-\\d{2})?$"), temperature = false, maxTokensField = MAX_COMPLETION,
                 thinkingOff = mapOf("reasoning_effort" to "minimal"),
             ),
             ParamRule( // gpt-5.1 以後（5.1/5.2/5.4/5.5/5.6…）：none＝完全不思考
@@ -322,7 +327,7 @@ object LlmProviders {
 
     /** 解出這次請求該套哪條規則（純函式；model 大小寫不敏感）。 */
     fun ruleFor(providerId: String?, model: String): ParamRule {
-        val m = model.trim().lowercase()
+        val m = model.trim().lowercase(java.util.Locale.ROOT)
         val rules = PARAM_RULES[providerId] ?: return DEFAULT_RULE
         return rules.firstOrNull { it.modelPattern?.containsMatchIn(m) ?: true } ?: DEFAULT_RULE
     }
@@ -345,7 +350,10 @@ object LlmProviders {
     ): Map<String, Any> {
         val rule = ruleFor(providerId, model)
         val out = LinkedHashMap<String, Any>()
-        if (rule.temperature) out["temperature"] = temperature.coerceIn(rule.temperatureRange)
+        if (rule.temperature) {
+            val safeTemperature = if (temperature.isNaN()) 0.3 else temperature
+            out["temperature"] = safeTemperature.coerceIn(rule.temperatureRange)
+        }
         out.putAll(if (thinking) rule.thinkingOn else rule.thinkingOff)
         return out
     }
@@ -358,32 +366,160 @@ object LlmProviders {
 
     /** 最終聊天端點（→ [TranslatorConfig.apiBase]）：baseEditable 用使用者 [base]、否則用預設 [LlmProvider.chatUrl]。 */
     fun chatUrlOf(p: LlmProvider, base: String): String =
-        if (p.baseEditable) deriveChatUrl(base) else p.chatUrl
+        if (p.baseEditable) editableEndpoint(base, models = false) else p.chatUrl
 
     /** 最終列模型端點：baseEditable 用使用者 [base]、否則用預設 [LlmProvider.modelsUrl]。 */
     fun modelsUrlOf(p: LlmProvider, base: String): String =
-        if (p.baseEditable) deriveModelsUrl(base) else p.modelsUrl
+        if (p.baseEditable) editableEndpoint(base, models = true) else p.modelsUrl
 
-    /** 使用者 base → 聊天端點。容忍填 origin / `.../v1` / 完整端點。 */
-    private fun deriveChatUrl(base: String): String {
-        val b = base.trim().trimEnd('/')
-        return when {
-            b.isEmpty() -> ""
-            b.contains("/chat/completions") || b.endsWith("/completions") -> b
-            b.endsWith("/v1") -> "$b/chat/completions"
-            else -> "$b/v1/chat/completions"
+    internal fun validateLlmEndpointUrl(
+        rawUrl: String,
+        providerId: String,
+        hasApiKey: Boolean,
+        requireHttps: Boolean = false,
+    ): HttpUrl {
+        val url = rawUrl.trim().toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("Invalid LLM endpoint URL")
+        require(url.username.isEmpty() && url.password.isEmpty()) {
+            "LLM endpoint URL must not contain credentials"
+        }
+        require(url.fragment == null) {
+            "LLM endpoint URL must not contain a fragment"
+        }
+        if (!url.isHttps) {
+            val host = url.host
+            if (requireHttps || !byId(providerId).baseEditable) {
+                require(isLoopbackHost(host)) {
+                    "HTTPS is required for this LLM endpoint"
+                }
+            } else {
+                require(isPrivateOrLocalHost(host)) {
+                    if (hasApiKey) {
+                        "Refusing to send API key over cleartext HTTP to a public host"
+                    } else {
+                        "Refusing cleartext HTTP to a public host; use HTTPS or a private/local endpoint"
+                    }
+                }
+            }
+        }
+        return url
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val normalized = host.lowercase(Locale.ROOT).trimEnd('.')
+        if (normalized.isEmpty()) return false
+        if (normalized == "localhost") return true
+        parseIpv4Literal(normalized)?.let { bytes ->
+            return (bytes[0].toInt() and 0xFF) == 127
+        }
+        parseIpv6Literal(normalized)?.let { bytes ->
+            return isLoopbackIpBytes(bytes)
+        }
+        return false
+    }
+
+    private fun isPrivateOrLocalHost(host: String): Boolean {
+        val normalized = host.lowercase(Locale.ROOT).trimEnd('.')
+        if (normalized.isEmpty()) return false
+        if (normalized == "localhost") return true
+        parseIpv4Literal(normalized)?.let { bytes ->
+            return isPrivateOrLoopbackIpv4(bytes)
+        }
+        parseIpv6Literal(normalized)?.let { bytes ->
+            return when (bytes.size) {
+                4 -> isPrivateOrLoopbackIpv4(bytes)
+                16 -> isLoopbackIpBytes(bytes) || isPrivateIpv6(bytes)
+                else -> false
+            }
+        }
+        if ('.' !in normalized) return true
+        return PRIVATE_HOST_SUFFIXES.any { suffix ->
+            normalized.length > suffix.length && normalized.endsWith(suffix)
         }
     }
 
-    /** 使用者 base → 列模型端點（同 origin 的 `/v1/models`）。 */
-    private fun deriveModelsUrl(base: String): String {
-        var b = base.trim().trimEnd('/')
-        if (b.isEmpty()) return ""
-        if (b.contains("/chat/completions")) b = b.substringBefore("/chat/completions").trimEnd('/')
-        return when {
-            b.endsWith("/models") -> b
-            b.endsWith("/v1") -> "$b/models"
-            else -> "$b/v1/models"
+    private fun parseIpv4Literal(host: String): ByteArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            bytes[i] = value.toByte()
         }
+        return bytes
+    }
+
+    private fun parseIpv6Literal(host: String): ByteArray? {
+        val bare = if (host.startsWith('[') && host.endsWith(']')) host.substring(1, host.length - 1) else host
+        if (bare.isEmpty() || ':' !in bare) return null
+        for (c in bare) {
+            val ok = c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' || c == ':' || c == '.'
+            if (!ok) return null
+        }
+        return runCatching { InetAddress.getByName(bare).address }.getOrNull()
+    }
+
+    private fun isLoopbackIpBytes(bytes: ByteArray): Boolean = when (bytes.size) {
+        4 -> (bytes[0].toInt() and 0xFF) == 127
+        16 -> (0 until 15).all { bytes[it].toInt() == 0 } && (bytes[15].toInt() and 0xFF) == 1
+        else -> false
+    }
+
+    private fun isPrivateOrLoopbackIpv4(bytes: ByteArray): Boolean {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        return b0 == 127 ||
+            b0 == 10 ||
+            (b0 == 172 && (b1 and 0xF0) == 16) ||
+            (b0 == 192 && b1 == 168) ||
+            (b0 == 169 && b1 == 254) ||
+            (b0 == 100 && (b1 and 0xC0) == 64)
+    }
+
+    private fun isPrivateIpv6(bytes: ByteArray): Boolean {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        return (b0 == 0xFE && (b1 and 0xC0) == 0x80) ||
+            (b0 and 0xFE) == 0xFC
+    }
+
+    private val PRIVATE_HOST_SUFFIXES = listOf(".local", ".internal", ".lan", ".home.arpa", ".ts.net")
+
+    private fun editableEndpoint(base: String, models: Boolean): String {
+        val url = base.trim().toHttpUrlOrNull() ?: return ""
+        require(url.username.isEmpty() && url.password.isEmpty()) {
+            "LLM endpoint URL must not contain credentials"
+        }
+        val path = url.encodedPath.trimEnd('/')
+        val builder = url.newBuilder().fragment(null)
+
+        if (path.endsWith("/models")) {
+            val list = builder.encodedPath(path).build()
+            return if (models) list.toString() else checkNotNull(list.resolve("chat/completions")).toString()
+        }
+
+        val chatPath = "/chat/completions"
+        val prefix = when {
+            path.endsWith("/v1") -> path
+            path.endsWith(chatPath) -> path.removeSuffix(chatPath)
+            // Keep explicit chat subroutes, but match whole path segments in gateway names.
+            "$chatPath/" in path -> path.substringBefore("$chatPath/")
+            path.endsWith("/completions") -> path.removeSuffix("/completions")
+            else -> path
+        }.trimEnd('/')
+        if (prefix != path) {
+            if (!models) return builder.encodedPath(path).build().toString()
+            // Options on a full chat URL belong to that operation alone.
+            builder.query(null)
+            if (prefix.endsWith("/models")) return builder.encodedPath(prefix).build().toString()
+            if (prefix.isNotEmpty()) return builder.encodedPath("$prefix/models").build().toString()
+        }
+
+        val apiRoot = if (prefix.endsWith("/v1")) prefix else "$prefix/v1"
+        val route = if (models) "models" else "chat/completions"
+        return builder.encodedPath("$apiRoot/$route").build().toString()
     }
 }

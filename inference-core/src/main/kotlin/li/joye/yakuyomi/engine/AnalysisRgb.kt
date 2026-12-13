@@ -3,6 +3,7 @@ package li.joye.yakuyomi.engine
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Rect
 
 /**
  * A read-only RGB-analysis view of a caller-owned source image.
@@ -130,6 +131,8 @@ class AnalysisRgb private constructor(
             val pixels = IntArray(tileWidth * tileRows)
             var matte: Bitmap? = null
             var matteCanvas: Canvas? = null
+            val srcRect = Rect()
+            val dstRect = Rect()
             try {
                 for (dy in 0 until height step tileRows) {
                     val rows = minOf(tileRows, height - dy)
@@ -137,7 +140,14 @@ class AnalysisRgb private constructor(
                         checkActive()
                         val columns = minOf(tileWidth, width - dx)
                         source.getPixels(pixels, 0, columns, x + dx, y + dy, columns, rows)
-                        if ((0 until columns * rows).any { (pixels[it] ushr 24) != 255 }) {
+                        var hasNonOpaque = false
+                        for (i in 0 until columns * rows) {
+                            if ((pixels[i] ushr 24) != 255) {
+                                hasNonOpaque = true
+                                break
+                            }
+                        }
+                        if (hasNonOpaque) {
                             val surface = matte ?: Bitmap.createBitmap(
                                 tileWidth, tileRows, Bitmap.Config.ARGB_8888,
                             ).also {
@@ -145,9 +155,11 @@ class AnalysisRgb private constructor(
                                 it.density = source.density
                                 matteCanvas = Canvas(it)
                             }
+                            srcRect.set(x + dx, y + dy, x + dx + columns, y + dy + rows)
+                            dstRect.set(0, 0, columns, rows)
                             requireNotNull(matteCanvas).apply {
                                 drawColor(Color.WHITE)
-                                drawBitmap(source, -(x + dx).toFloat(), -(y + dy).toFloat(), null)
+                                drawBitmap(source, srcRect, dstRect, null)
                             }
                             surface.getPixels(pixels, 0, columns, 0, 0, columns, rows)
                         }

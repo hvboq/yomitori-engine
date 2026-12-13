@@ -1,12 +1,17 @@
 package li.joye.yakuyomi.engine
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,6 +20,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -52,23 +58,61 @@ object ModelDownloader {
 
     /** 預設 manifest 位置（引擎 repo 公開後生效；reader 可覆寫成 release 資產或自架）。 */
     const val DEFAULT_MANIFEST_URL =
-        "https://raw.githubusercontent.com/joyeli/yakuyomi-engine/main/models.json"
+        "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json"
 
     private val client = OkHttpClient.Builder()
+        .addNetworkInterceptor { chain ->
+            validateUrlAsIo(chain.request().url)
+            chain.proceed(chain.request()).withBoundedRetryAfter()
+        }
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .callTimeout(15, TimeUnit.MINUTES)
         .followSslRedirects(false)
         .build()
 
+    internal fun Response.withBoundedRetryAfter(): Response {
+        if (code != 503 && code != 408) return this
+        val value = header("Retry-After") ?: return this
+        if (value.length < 10 || value.toIntOrNull() != null || !value.all { it in '0'..'9' }) return this
+        return newBuilder().header("Retry-After", Int.MAX_VALUE.toString()).build()
+    }
+
     /** 撈 manifest → 模型清單。失敗拋例外（reader 接住顯示）。 */
     suspend fun fetchManifest(url: String = DEFAULT_MANIFEST_URL): List<RemoteModel> = fetchManifest(url, client)
+
+    internal fun manifestClientFor(httpClient: OkHttpClient): OkHttpClient = httpClient.newBuilder()
+        .callTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .followSslRedirects(false)
+        .apply {
+            if (httpClient !== client) {
+                addNetworkInterceptor { chain ->
+                    validateUrlAsIo(chain.request().url)
+                    chain.proceed(chain.request())
+                }
+            }
+        }
+        .build()
+
+    internal fun downloadClientFor(httpClient: OkHttpClient): OkHttpClient = if (httpClient === client) {
+        httpClient
+    } else {
+        httpClient.newBuilder()
+            .followSslRedirects(false)
+            .addNetworkInterceptor { chain ->
+                validateUrlAsIo(chain.request().url)
+                chain.proceed(chain.request())
+            }
+            .build()
+    }
 
     internal suspend fun fetchManifest(url: String, httpClient: OkHttpClient): List<RemoteModel> =
         withContext(Dispatchers.IO) {
             validateUrl(url)
+            val manifestClient = manifestClientFor(httpClient)
             val req = Request.Builder().url(url).get().build()
-            execute(httpClient, req) { resp ->
+            execute(manifestClient, req) { resp ->
                 if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
                 val source = resp.body.source()
                 require(resp.body.contentLength() <= MAX_MANIFEST_BYTES) { "Model manifest too large" }
@@ -104,34 +148,257 @@ object ModelDownloader {
         onProgress: (ModelProgress) -> Unit = {},
     ): Map<String, File> = ensure(models, destDir, client, onProgress)
 
+    /**
+     * Called synchronously after each verified file is published, including during cancellation.
+     * For a family the observer runs between renames and must return for publication to continue.
+     */
+    suspend fun ensure(
+        models: List<RemoteModel>,
+        destDir: File,
+        onFilePublished: (RemoteModel) -> Unit,
+        onProgress: (ModelProgress) -> Unit,
+    ): Map<String, File> = ensure(models, destDir, client, onFilePublished, onProgress)
+
     internal suspend fun ensure(
         models: List<RemoteModel>,
         destDir: File,
         httpClient: OkHttpClient,
         onProgress: (ModelProgress) -> Unit = {},
+    ): Map<String, File> = ensure(models, destDir, httpClient, {}, onProgress)
+
+    internal suspend fun ensure(
+        models: List<RemoteModel>,
+        destDir: File,
+        httpClient: OkHttpClient,
+        onFilePublished: (RemoteModel) -> Unit,
+        onProgress: (ModelProgress) -> Unit,
+    ): Map<String, File> = ensure(models, destDir, httpClient, ::sha256, onFilePublished, onProgress)
+
+    internal suspend fun ensure(
+        models: List<RemoteModel>,
+        destDir: File,
+        httpClient: OkHttpClient,
+        hash: (File, () -> Unit) -> String,
+        onFilePublished: (RemoteModel) -> Unit,
+        onProgress: (ModelProgress) -> Unit,
     ): Map<String, File> = withContext(Dispatchers.IO) {
         validateModels(models)
-        require(destDir.isDirectory || destDir.mkdirs()) { "Cannot create model directory" }
-        val out = LinkedHashMap<String, File>()
-        for (m in models) {
-            currentCoroutineContext().ensureActive()
-            val file = File(destDir, m.name)
-            require(file.canonicalFile.parentFile == destDir.canonicalFile) { "Model path escapes directory" }
-            if (file.exists() && file.length() == m.size && sha256(file) == m.sha256) {
-                onProgress(ModelProgress.Done(m.role, m.name)) // 已是正確版本
-                out[m.role] = file
-                continue
-            }
-            try {
-                downloadOne(m, file, httpClient, onProgress)
-                onProgress(ModelProgress.Done(m.role, m.name))
-                out[m.role] = file
-            } catch (t: Throwable) {
-                onProgress(ModelProgress.Failed(m.role, m.name, t.message ?: t.javaClass.simpleName))
-                throw t
+        require(!Files.isSymbolicLink(destDir.toPath())) { "Model directory is a symbolic link" }
+        require(destDir.isDirectory || destDir.mkdirs() || destDir.isDirectory) {
+            "Cannot use model directory"
+        }
+        val root = destDir.canonicalFile
+        val names = models.map { it.name }.toSet()
+        val groups = models.groupBy { model -> familyParam(model.name, names) }
+        withDestinationLock(root) {
+            for ((param, group) in groups) {
+                currentCoroutineContext().ensureActive()
+                if (group.size == 1) {
+                    val model = group.single()
+                    ensureFile(model, childFile(root, model.name), httpClient, hash, onFilePublished, onProgress)
+                } else {
+                    ensureFamily(root, param, group, httpClient, hash, onFilePublished, onProgress)
+                }
             }
         }
-        out
+        models.associate { it.role to File(destDir, it.name) }
+    }
+
+    private fun familyParam(name: String, names: Set<String>): String {
+        val direct = name.substringBeforeLast('.')
+        if ((name.endsWith(".bin") || name.endsWith(".param")) && "$direct.bin" in names && "$direct.param" in names) {
+            return "$direct.param"
+        }
+        val base = when {
+            name.endsWith("_mixed.ncnn.param") -> name.removeSuffix("_mixed.ncnn.param")
+            name.endsWith(".ncnn.bin") -> name.removeSuffix(".ncnn.bin")
+            else -> return name
+        }
+        if ("${base}_mixed.ncnn.param" in names && "$base.ncnn.bin" in names) return "$base.ncnn.param"
+        return name
+    }
+
+    private class DestinationLock {
+        val mutex = Mutex()
+        var users = 0
+    }
+
+    private val locks = mutableMapOf<File, DestinationLock>()
+
+    private suspend fun withDestinationLock(root: File, block: suspend () -> Unit) {
+        val lock = synchronized(locks) {
+            locks.getOrPut(root) { DestinationLock() }.also { it.users++ }
+        }
+        try {
+            lock.mutex.withLock { block() }
+        } finally {
+            synchronized(locks) { if (--lock.users == 0) locks.remove(root) }
+        }
+    }
+
+    private fun childFile(dir: File, name: String): File = File(dir, name).also {
+        require(!Files.exists(it.toPath(), NOFOLLOW_LINKS) || Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS)) {
+            "Invalid model file"
+        }
+    }
+
+    private suspend fun matches(file: File, model: RemoteModel, hash: (File, () -> Unit) -> String): Boolean {
+        val context = currentCoroutineContext()
+        return file.isFile && file.length() == model.size && hash(file) { context.ensureActive() } == model.sha256
+    }
+
+    private suspend fun ensureFile(
+        model: RemoteModel,
+        dest: File,
+        client: OkHttpClient,
+        hash: (File, () -> Unit) -> String,
+        published: (RemoteModel) -> Unit,
+        progress: (ModelProgress) -> Unit,
+    ) {
+        try {
+            if (!matches(dest, model, hash)) downloadOne(model, dest, client, published, progress)
+            currentCoroutineContext().ensureActive()
+            progress(ModelProgress.Done(model.role, model.name))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            progress(ModelProgress.Failed(model.role, model.name, t.message ?: t.javaClass.simpleName))
+            throw t
+        }
+    }
+
+    private suspend fun ensureFamily(
+        root: File,
+        param: String,
+        models: List<RemoteModel>,
+        client: OkHttpClient,
+        hash: (File, () -> Unit) -> String,
+        published: (RemoteModel) -> Unit,
+        progress: (ModelProgress) -> Unit,
+    ) {
+        val stage = File(root, UPDATE_PREFIX + param)
+        val changed = mutableListOf<RemoteModel>()
+        for (model in models) {
+            currentCoroutineContext().ensureActive()
+            if (matches(childFile(root, model.name), model, hash)) {
+                currentCoroutineContext().ensureActive()
+                progress(ModelProgress.Done(model.role, model.name))
+            } else {
+                check(stage.mkdir() || Files.isDirectory(stage.toPath(), NOFOLLOW_LINKS)) { "Invalid model staging directory" }
+                for (file in stage.listFiles().orEmpty()) {
+                    if (partialModelName(file.name) == model.name && !file.isDirectory) file.delete()
+                }
+                // Recheck any verified file left by an interrupted attempt against this manifest.
+                ensureFile(model, childFile(stage, model.name), client, hash, {}, progress)
+                changed += model
+            }
+        }
+
+        currentCoroutineContext().ensureActive()
+        if (changed.isNotEmpty()) {
+            ModelFileAccess.withStableNames { publishFamily(root, stage, param, changed, models.any { it.name == param }, published) }
+        }
+        removeStage(stage)
+    }
+
+    private fun publishFamily(
+        root: File,
+        stage: File,
+        param: String,
+        changed: List<RemoteModel>,
+        includesBase: Boolean,
+        published: (RemoteModel) -> Unit,
+    ) {
+        val hidden = mutableListOf<Pair<File, File>>()
+        var replaced = false
+        val holdBase = includesBase && changed.size > 1 && changed.none { it.name == param }
+        try {
+            if (holdBase) {
+                // Keep the base-name readiness signal hidden until the whole family is ready.
+                val live = childFile(root, param)
+                val staged = childFile(stage, param)
+                atomicMove(live, staged)
+                hidden.add(staged to live)
+            }
+            if (changed.any { it.name.endsWith(".bin") }) {
+                for (model in changed.filter { it.name.endsWith(".param") }) {
+                    val live = childFile(root, model.name)
+                    if (live.exists()) {
+                        val previous = childFile(stage, ".previous-" + model.name)
+                        atomicMove(live, previous)
+                        hidden.add(previous to live)
+                    }
+                }
+            }
+            val publishOrder = changed.sortedBy { model ->
+                when {
+                    model.name.endsWith(".bin") -> 0
+                    model.name == param -> 2
+                    else -> 1
+                }
+            }
+            for (model in publishOrder) {
+                atomicMove(childFile(stage, model.name), childFile(root, model.name))
+                replaced = true
+                published(model)
+            }
+            if (holdBase) atomicMove(childFile(stage, param), childFile(root, param))
+        } catch (t: Throwable) {
+            if (!replaced) {
+                for ((previous, live) in hidden) {
+                    try {
+                        atomicMove(previous, live)
+                    } catch (restoreError: IOException) {
+                        t.addSuppressed(restoreError)
+                    }
+                }
+            }
+            throw t
+        }
+    }
+
+    private const val UPDATE_PREFIX = ".yakuyomi-update-"
+
+    /** Drop retry data for deleted or retired families when this process has no active writer for the directory. */
+    fun discardStagedUpdates(dir: File, acceptsParam: (String) -> Boolean) {
+        if (Files.isSymbolicLink(dir.toPath())) return
+        synchronized(locks) {
+            if (dir.canonicalFile in locks) return
+            for (stage in dir.listFiles().orEmpty()) {
+                if (stage.name.startsWith(UPDATE_PREFIX) && acceptsParam(stage.name.removePrefix(UPDATE_PREFIX))) {
+                    removeStage(stage)
+                }
+            }
+        }
+    }
+
+    private fun partialModelName(name: String): String? {
+        if (!name.endsWith(".part")) return null
+        val stem = name.removeSuffix(".part")
+        val number = stem.substringAfterLast('.').removePrefix("-")
+        if (number.isEmpty() || !number.all { it in '0'..'9' }) return null
+        return stem.substringBeforeLast('.')
+    }
+
+    private fun removeStage(stage: File) {
+        if (!Files.isDirectory(stage.toPath(), NOFOLLOW_LINKS)) return
+        val param = stage.name.removePrefix(UPDATE_PREFIX)
+        if (!param.endsWith(".param")) return
+        val names = buildSet {
+            add(param)
+            add(param.removeSuffix(".param") + ".bin")
+            if (param.endsWith(".ncnn.param")) add(param.removeSuffix(".ncnn.param") + "_mixed.ncnn.param")
+        }
+        for (file in stage.listFiles().orEmpty()) {
+            val owned = file.name in names || partialModelName(file.name) in names || file.name == ".previous" ||
+                (file.name.startsWith(".previous-") && file.name.removePrefix(".previous-") in names)
+            if (owned && !file.isDirectory) file.delete()
+        }
+        stage.delete() // Succeeds only when empty, leaving other files untouched.
+    }
+
+    private fun atomicMove(from: File, to: File) {
+        Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
     /** 串流下載到 `<name>.part` 再 rename（避免半成品被當完整檔）。 */
@@ -139,11 +406,13 @@ object ModelDownloader {
         m: RemoteModel,
         dest: File,
         httpClient: OkHttpClient,
+        onFilePublished: (RemoteModel) -> Unit,
         onProgress: (ModelProgress) -> Unit,
     ) {
         val context = currentCoroutineContext()
+        val downloadClient = downloadClientFor(httpClient)
         val req = Request.Builder().url(m.url).get().build()
-        execute(httpClient, req) { resp ->
+        execute(downloadClient, req) { resp ->
             if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
             val body = resp.body
             require(body.contentLength() == -1L || body.contentLength() == m.size) { "Model size mismatch" }
@@ -178,7 +447,8 @@ object ModelDownloader {
                 require(got == m.sha256) { "sha256 mismatch" }
                 context.ensureActive()
                 // Validate before publication; failed transfers must leave the previous model intact.
-                Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                ModelFileAccess.withStableNames { atomicMove(tmp, dest) }
+                onFilePublished(m)
             } finally {
                 tmp.delete()
             }
@@ -199,37 +469,60 @@ object ModelDownloader {
     }
 
     private fun validateUrl(value: String) {
-        val url = value.toHttpUrl()
+        validateUrl(value.toHttpUrl())
+    }
+
+    private fun validateUrl(url: HttpUrl) {
         require(url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.fragment == null) {
             "Model URLs must use HTTPS without credentials or fragments"
         }
     }
 
-    private suspend fun <T> execute(httpClient: OkHttpClient, request: Request, block: (Response) -> T): T =
-        suspendCancellableCoroutine { continuation ->
-            val call = httpClient.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    continuation.resumeWith(Result.failure(e))
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    continuation.resumeWith(runCatching { response.use { block(it) } })
-                }
-            })
+    internal fun validateUrlAsIo(url: HttpUrl) {
+        try {
+            validateUrl(url)
+        } catch (e: IllegalArgumentException) {
+            throw IOException(e.message, e)
         }
+    }
+
+    private suspend fun <T> execute(httpClient: OkHttpClient, request: Request, block: (Response) -> T): T {
+        currentCoroutineContext().ensureActive()
+        val finished = CompletableDeferred<Result<T>>()
+        val call = httpClient.newCall(request)
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                finished.complete(Result.failure(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                finished.complete(runCatching { response.use { block(it) } })
+            }
+        })
+        try {
+            return finished.await().getOrThrow()
+        } finally {
+            if (!finished.isCompleted) {
+                call.cancel()
+                // A response already writing a file must finish before this batch reports its terminal state.
+                withContext(NonCancellable) { finished.join() }
+            }
+        }
+    }
 
     private const val MAX_MANIFEST_BYTES = 1024L * 1024L
     private const val MAX_MODEL_BYTES = 1024L * 1024L * 1024L
     private const val MAX_MODELS = 64
 
     /** 串流算 sha256（64KB buffer，不把整顆模型讀進 heap）。 */
-    fun sha256(file: File): String {
+    fun sha256(file: File): String = sha256(file) {}
+
+    internal fun sha256(file: File, checkActive: () -> Unit): String {
         val md = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buf = ByteArray(1 shl 16)
             while (true) {
+                checkActive()
                 val read = input.read(buf)
                 if (read < 0) break
                 md.update(buf, 0, read)

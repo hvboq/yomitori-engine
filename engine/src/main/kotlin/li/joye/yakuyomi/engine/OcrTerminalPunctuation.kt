@@ -56,19 +56,35 @@ internal object OcrTerminalPunctuation {
             return queue.copyOf(count)
         }
         val core = component(128) ?: return null
-        val left = core.minOf { it % width }; val right = core.maxOf { it % width }
-        val top = core.minOf { it / width }; val bottom = core.maxOf { it / width }
+        var left = width
+        var right = -1
+        var top = height
+        var bottom = -1
+        for (idx in core) {
+            val x = idx % width
+            val y = idx / width
+            if (x < left) left = x
+            if (x > right) right = x
+            if (y < top) top = y
+            if (y > bottom) bottom = y
+        }
         if (right >= width - 1) return null // Clipped marks are ambiguous.
         val cw = right - left + 1
         val ch = bottom - top + 1
         if (cw < 4 || ch < 4 || cw > height * 0.42f || ch > height * 0.42f) return null
         if (cw.toFloat() / ch !in 0.7f..1.4f || top < height * 0.52f || bottom >= height - 1) return null
-        val coreSet = core.toHashSet()
-        for (y in 0 until height) for (x in left..right) {
-            val p = pixels[y * width + x]
-            val r = (p ushr 16) and 255; val g = (p ushr 8) and 255; val b = p and 255
-            if (maxOf(r, g, b) - minOf(r, g, b) > 24) return null // Color/art is not punctuation evidence.
-            if (y in top..bottom && dark(x, y) && y * width + x !in coreSet) return null
+        val inCore = BooleanArray(cw * ch)
+        for (idx in core) inCore[(idx / width - top) * cw + (idx % width - left)] = true
+        fun isCore(x: Int, y: Int): Boolean =
+            x in left..right && y in top..bottom && inCore[(y - top) * cw + (x - left)]
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in left..right) {
+                val p = pixels[row + x]
+                val r = (p ushr 16) and 255; val g = (p ushr 8) and 255; val b = p and 255
+                if (maxOf(r, g, b) - minOf(r, g, b) > 24) return null // Color/art is not punctuation evidence.
+                if (y in top..bottom && dark(x, y) && !inCore[(y - top) * cw + (x - left)]) return null
+            }
         }
         if (core.size.toFloat() / (cw * ch) !in 0.18f..0.72f) return null
 
@@ -76,9 +92,13 @@ internal object OcrTerminalPunctuation {
         var bodyTop = height
         var bodyBottom = -1
         var bodyRight = -1
-        for (x in 0 until width) for (y in 0 until height) if (dark(x, y) && y * width + x !in coreSet) {
-            bodyTop = minOf(bodyTop, y); bodyBottom = maxOf(bodyBottom, y)
-            bodyRight = maxOf(bodyRight, x)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if (dark(x, y) && !isCore(x, y)) {
+                    bodyTop = minOf(bodyTop, y); bodyBottom = maxOf(bodyBottom, y)
+                    bodyRight = maxOf(bodyRight, x)
+                }
+            }
         }
         if (bodyBottom - bodyTop + 1 < height * 0.55f || kotlin.math.abs(bottom - bodyBottom) > height * 0.15f) return null
         // A terminal mark must be beside the body, not a ring below/above it or distant decoration.
@@ -90,7 +110,6 @@ internal object OcrTerminalPunctuation {
         var count = 0
         var head = 0
         val exterior = BooleanArray(cw * ch)
-        count = 0; head = 0
         fun enqueue(x: Int, y: Int) {
             if (x !in 0 until cw || y !in 0 until ch) return
             val cell = y * cw + x
@@ -118,7 +137,7 @@ internal object OcrTerminalPunctuation {
         val antialiased = component(250) ?: return null
         if (antialiased.any {
                 val x = it % width; val y = it / width
-                x !in left - 2..right + 2 || y !in top - 2..bottom + 2 || (dark(x, y) && it !in coreSet)
+                x !in left - 2..right + 2 || y !in top - 2..bottom + 2 || (dark(x, y) && !isCore(x, y))
             }) return null
         val gap = left - bodyRight - 1
         val bodyEnd = if (gap >= max(2, height / 24)) (bodyRight + left + 1) / 2 else width
@@ -135,6 +154,9 @@ internal object OcrTerminalPunctuation {
         if (body.isEmpty() || !original.startsWith(body)) return null
         val tail = original.substring(body.length)
         if (tail.codePointCount(0, tail.length) > 1) return null
+        // Halfwidth voicing marks may be separate clusters on older platform iterators.
+        if (tail.startsWith('\uFF9E') || tail.startsWith('\uFF9F')) return null
+        if (tail.isNotEmpty() && textClusters(original).last() != tail) return null
         return "$body。"
     }
 }

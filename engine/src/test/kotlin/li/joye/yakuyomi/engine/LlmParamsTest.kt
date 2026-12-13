@@ -106,6 +106,16 @@ class LlmParamsTest {
         assertEquals(0.0, params("deepseek", "deepseek-v4-flash", temp = -1.0)["temperature"] as Double, 1e-9)
     }
 
+    @Test fun nanTemperatureDefaultsAndInfinitiesClampToTheProviderRange() {
+        assertEquals(0.3, params("custom", "model", temp = Double.NaN)["temperature"] as Double, 1e-9)
+        assertEquals(2.0, params("custom", "model", temp = Double.POSITIVE_INFINITY)["temperature"] as Double, 1e-9)
+        assertEquals(0.0, params("custom", "model", temp = Double.NEGATIVE_INFINITY)["temperature"] as Double, 1e-9)
+        assertEquals(0.3, params("qwen", "qwen-plus", temp = Double.NaN)["temperature"] as Double, 1e-9)
+        assertEquals(1.99, params("qwen", "qwen-plus", temp = Double.POSITIVE_INFINITY)["temperature"] as Double, 1e-9)
+        assertEquals(0.01, params("qwen", "qwen-plus", temp = Double.NEGATIVE_INFINITY)["temperature"] as Double, 1e-9)
+        assertFalse(params("openai", "gpt-5", temp = Double.NaN).containsKey("temperature"))
+    }
+
     @Test fun modelMatchIsCaseInsensitiveAndTrimmed() {
         assertFalse(params("openai", "  GPT-5.6  ").containsKey("temperature"))
         assertEquals("none", params("openai", "  GPT-5.6  ")["reasoning_effort"])
@@ -229,5 +239,43 @@ class LlmParamsTest {
         val out = LlmProviders.requestParams(null, "o3", false, 0.3)
         assertTrue(out.containsKey("temperature"))
         assertEquals(setOf("temperature"), out.keys)
+    }
+
+    @Test fun openAiGpt5ProAndDatedSnapshotsMatchIntendedParamRules() {
+        for (pro in listOf("gpt-5-pro", "gpt-5.2-pro", "gpt-5.6-pro", "gpt-5.2-pro-2026-01-01")) {
+            val out = params("openai", pro)
+            assertFalse("$pro should not send temperature", out.containsKey("temperature"))
+            assertFalse("$pro should not send reasoning_effort", out.containsKey("reasoning_effort"))
+            assertEquals("max_completion_tokens", LlmProviders.maxTokensFieldOf("openai", pro))
+        }
+        for (snapshot in listOf("gpt-5-2025-08-07", "gpt-5-mini-2025-08-07", "gpt-5-nano-2025-08-07")) {
+            val out = params("openai", snapshot)
+            assertFalse("$snapshot should not send temperature", out.containsKey("temperature"))
+            assertEquals("minimal", out["reasoning_effort"])
+            assertEquals("max_completion_tokens", LlmProviders.maxTokensFieldOf("openai", snapshot))
+        }
+    }
+
+    @Test fun thinkingRejectionRecognizesPydanticAndUnexpectedFieldErrors() {
+        assertTrue(
+            LlmTranslator.isThinkingParamRejection(
+                """HTTP 400 {"detail":[{"type":"extra_forbidden","loc":["body","enable_thinking"],"msg":"Extra inputs are not permitted"}]}""",
+            ),
+        )
+        assertTrue(
+            LlmTranslator.isThinkingParamRejection(
+                """HTTP 400 {"error":{"message":"Unexpected parameter: 'reasoning_effort'"}}""",
+            ),
+        )
+        assertFalse(
+            LlmTranslator.isThinkingParamRejection(
+                """HTTP 400 {"detail":[{"type":"extra_forbidden","loc":["body","other_field"],"msg":"Extra inputs are not permitted"}]}""",
+            ),
+        )
+        assertFalse(
+            LlmTranslator.isThinkingParamRejection(
+                """HTTP 500 Extra inputs are not permitted: enable_thinking""",
+            ),
+        )
     }
 }

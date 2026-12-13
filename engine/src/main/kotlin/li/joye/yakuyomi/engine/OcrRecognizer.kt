@@ -12,6 +12,11 @@ interface OcrRecognizer : AutoCloseable {
     val intentionalFilterContext: TranslationContext? get() = null
 
     suspend fun recognize(page: Bitmap, lines: List<TextLine>): Set<TextLine>
+
+    /**
+     * Normal return requires the warm-up attempt to complete. Implementations propagate failures;
+     * the lifetime owner decides whether an ordinary failure permits a serialized fallback.
+     */
     fun warmUp()
     override fun close()
 }

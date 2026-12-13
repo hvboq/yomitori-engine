@@ -110,6 +110,58 @@ class ProcessingFailureTest {
         assertFalse(classified.message.orEmpty().contains(SECRET))
     }
 
+    @Test fun exactStructuredLengthReasonHasItsOwnSafeFailureKind() {
+        val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+            requireCompleteTranslationResponse("length")
+        }
+        assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.OUTPUT_LIMIT), classified.failure)
+        assertTrue(translationFailureCause(classified) is IllegalArgumentException)
+        assertEquals("Translation output limit reached", translationFailureCause(classified).message)
+        assertEquals(
+            "ProcessingFailure(stage=TRANSLATE, kind=OUTPUT_LIMIT)",
+            classified.failure.toString(),
+        )
+    }
+
+    @Test fun emptyAndStopFinishReasonsRemainCompatibleWithCompleteBatches() {
+        for (finish in listOf("", "stop")) {
+            withTranslationRequestFailure {
+                withInvalidTranslationResponse { requireCompleteTranslationResponse(finish) }
+            }
+            assertEquals(
+                listOf("first", "second"),
+                parseClassifiedTranslations("<|2|>second\n<|1|>first", 2, null),
+            )
+        }
+    }
+
+    @Test fun otherExplicitFinishReasonsRemainInvalidAndDoNotCopyTheirValue() {
+        for (finish in listOf("content_filter", "tool_calls", "Length", " length", "length ", "length\n", SECRET)) {
+            val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+                requireCompleteTranslationResponse(finish)
+            }
+            assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.INVALID_RESPONSE), classified.failure)
+            assertEquals("Incomplete completion", translationFailureCause(classified).message)
+            assertFalse(classified.message.orEmpty().contains(SECRET))
+            assertFalse(classified.failure.toString().contains(SECRET))
+        }
+    }
+
+    @Test fun outputLimitAttributionAndIdentitySurviveBothOuterBoundaries() {
+        val classified = assertThrows(ClassifiedTranslationFailure::class.java) {
+            requireCompleteTranslationResponse("length")
+        }
+        val actual = assertThrows(ClassifiedTranslationFailure::class.java) {
+            withTranslationRequestFailure {
+                withInvalidTranslationResponse { throw classified }
+            }
+        }
+        assertSame(classified, actual)
+        assertEquals(FailureKind.OUTPUT_LIMIT, translationFailure(actual).kind)
+        assertEquals(classified.failure, pipelineFailure("translate", actual))
+        assertEquals(ProcessingFailure(ProcessingStage.OCR, FailureKind.UNKNOWN), pipelineFailure("ocr", actual))
+    }
+
     @Test fun missingDuplicateBlankAndTruncatedIdsRejectTheEntireResponse() {
         for (raw in listOf(
             "",
@@ -234,6 +286,18 @@ class ProcessingFailureTest {
         )
     }
 
+    @Test fun outputLimitIsAppendedWithoutChangingExistingFailureKindOrdinals() {
+        val existingNames = listOf(
+            "DNS", "CONNECTION", "TIMEOUT", "TLS", "AUTH", "RATE_LIMIT", "HTTP_SERVER", "HTTP_REQUEST",
+            "INVALID_RESPONSE", "UNKNOWN",
+        )
+        assertEquals(existingNames + "OUTPUT_LIMIT", FailureKind.entries.map { it.name })
+        existingNames.forEachIndexed { ordinal, name ->
+            assertEquals(ordinal, FailureKind.valueOf(name).ordinal)
+        }
+        assertEquals(existingNames.size, FailureKind.OUTPUT_LIMIT.ordinal)
+    }
+
     @Test fun pipelineStagesDoNotInferNetworkCausesFromExceptionMessages() {
         val stages = mapOf(
             "detect" to ProcessingStage.DETECT,
@@ -272,6 +336,44 @@ class ProcessingFailureTest {
         assertEquals(2, attempts)
         assertEquals(FailureKind.HTTP_SERVER, error.failure.kind)
         assertEquals("HTTP 503", safeHttpError(translationFailureCause(error)))
+    }
+
+    @Test(timeout = 1_000)
+    fun sanitizeModelTranslationArtifactsHandlesLongWhitespaceRunsInLinearTime() {
+        val longInterior = "a" + " ".repeat(200_000) + "b"
+        assertEquals(longInterior, sanitizeModelTranslationArtifacts("一", longInterior))
+
+        val longSpacesEndingParen = "a" + " ".repeat(200_000) + ")"
+        assertEquals(longSpacesEndingParen, sanitizeModelTranslationArtifacts("一", longSpacesEndingParen))
+
+        val longSpacesWithNote = "a" + " ".repeat(200_000) + "(※설명)"
+        assertEquals("a", sanitizeModelTranslationArtifacts("一", longSpacesWithNote))
+
+        val longSpacesBeforeClose = "a" + " ".repeat(200_000) + "</code>"
+        assertEquals("a", sanitizeModelTranslationArtifacts("一", longSpacesBeforeClose))
+
+        val longSpacesBeforeDanglingAngle = "a\n" + " ".repeat(200_000) + "<"
+        assertEquals("a", sanitizeModelTranslationArtifacts("一", longSpacesBeforeDanglingAngle))
+
+        val maxLenNote = "본문 (※" + "가".repeat(160) + ")"
+        assertEquals("본문", sanitizeModelTranslationArtifacts("一", maxLenNote))
+
+        val overLenNote = "본문 (※" + "가".repeat(161) + ")"
+        assertEquals(overLenNote, sanitizeModelTranslationArtifacts("一", overLenNote))
+
+        val emptyNote = "본문 (※)"
+        assertEquals(emptyNote, sanitizeModelTranslationArtifacts("一", emptyNote))
+
+        val nestedParenNote = "본문 (※설명 (중첩))"
+        assertEquals(nestedParenNote, sanitizeModelTranslationArtifacts("一", nestedParenNote))
+
+        val parsed = parseClassifiedTranslations(
+            raw = "<|1|>$longInterior",
+            count = 1,
+            postProcess = null,
+            sources = listOf("一"),
+        )
+        assertEquals(listOf(longInterior), parsed)
     }
 
     private companion object {

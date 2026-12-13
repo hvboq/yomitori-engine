@@ -1,16 +1,33 @@
 package li.joye.yakuyomi.engine
 
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import li.joye.yakuyomi.engine.promptoptions.UNSUPPORTED
+import li.joye.yakuyomi.engine.promptoptions.fromTranslator
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.util.concurrent.TimeUnit
+
+/** The engine owns page retries. OkHttp must not independently resend a submitted translation. */
+class TranslationPostBody internal constructor(val bytes: ByteString) : RequestBody() {
+    override fun contentType() = "application/json; charset=utf-8".toMediaType()
+    override fun contentLength() = bytes.size.toLong()
+    override fun isOneShot() = true
+    override fun writeTo(sink: BufferedSink) {
+        sink.write(bytes)
+    }
+}
 
 /** LLM 一次請求的 token 用量（OpenAI 相容 `usage`）。供統計：成本/用量只記 token，不計價。 */
 data class Usage(val promptTokens: Int, val completionTokens: Int)
@@ -30,13 +47,21 @@ class LlmTranslator(
     private val apiKey: String,
     private val cfg: TranslatorConfig = TranslatorConfig(),
     private val postProcess: ((String) -> String)? = null,
-) : Translator, AutoCloseable {
+) : PromptOptionsTranslator, AutoCloseable {
 
     // An arbitrary postProcess lambda cannot be identified safely from its class or toString().
     override val translationContext: TranslationContext? =
         if (postProcess == null) TranslationContext.fromTranslator(cfg) else null
 
+    override fun contextForOptions(options: TranslationPromptOptions): TranslationContext? =
+        when {
+            options.isEmpty() -> translationContext
+            postProcess == null -> TranslationContext.fromTranslator(cfg, options)
+            else -> null
+        }
+
     private val client = OkHttpClient.Builder()
+        .addNetworkInterceptor { chain -> chain.proceed(chain.request()).withBounded503RetryAfter() }
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .callTimeout(150, TimeUnit.SECONDS)
@@ -94,6 +119,7 @@ class LlmTranslator(
 
     // —— 以下三個單值欄位只供**單執行緒**呼叫端（如 sandbox 診斷）用。★跨頁併發下會被別頁覆蓋 → race，
     //    併發路徑（[Pipeline]）**不讀這些**、改用 [translateDetailed] 的 per-call 回傳。 ——
+
     /** 最近一次失敗原因（診斷用；成功為 null）。★併發下會 race，見上。 */
     var lastError: String? = null
         private set
@@ -106,22 +132,41 @@ class LlmTranslator(
      * 翻譯一頁的所有 query → **per-call** [TranslateResult]（translations + usage + error + raw）。
      * 全程走區域變數、**不寫任何實例欄位** → 多頁併發呼叫互不干擾（跨頁流水線安全）。[Pipeline] 走這條。
      */
-    suspend fun translateDetailed(queries: List<String>): TranslateResult {
+    internal fun canStartRequest(options: TranslationPromptOptions = TranslationPromptOptions.EMPTY): Boolean {
+        if (!options.isEmpty() && postProcess != null) return false
+        if (requestLifetime.isClosed) return false
+        return runCatching {
+            LlmProviders.validateLlmEndpointUrl(cfg.apiBase, cfg.provider, apiKey.isNotBlank())
+        }.isSuccess
+    }
+
+    suspend fun translateDetailed(queries: List<String>): TranslateResult =
+        translateDetailedWithOptions(queries, TranslationPromptOptions.EMPTY)
+
+    suspend fun translateDetailedWithOptions(
+        queries: List<String>,
+        options: TranslationPromptOptions,
+    ): TranslateResult {
+        if (!options.isEmpty() &&
+            postProcess != null
+        ) {
+            return TranslateResult(queries, error = UNSUPPORTED)
+        }
         if (queries.isEmpty()) return TranslateResult(emptyList())
         return try {
             val lease = checkNotNull(requestLifetime.begin()) { "Translation client is closed" }
             lease.use {
-                val messages = buildMessages(queries)
+                val messages = buildMessages(queries, options)
                 val (raw, usage) = withTranslationRequestFailure { request(messages) }
-                val translations = parseClassifiedTranslations(raw, queries.size, postProcess)
-                TranslateResult(translations, usage, null, raw.take(220))
+                val translations = parseClassifiedTranslations(raw, queries.size, postProcess, queries)
+                TranslateResult(translations, usage, null, if (options.isEmpty()) raw.take(220) else null)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             // Provider error bodies and parser exceptions can reflect credentials or OCR text.
             val error = safeHttpError(translationFailureCause(t))
-            Log.e(TAG, "Translation failed; source retained: $error")
+            runCatching { Log.e(TAG, "Translation failed; source retained: $error") }
             TranslateResult(queries, null, error, null, translationFailure(t))
         }
     }
@@ -130,33 +175,110 @@ class LlmTranslator(
      * [Translator] 介面實作：委派 [translateDetailed]，並把 metadata 回填單值診斷欄位（**單執行緒**呼叫端用）。
      * 併發路徑請直接呼叫 [translateDetailed] 拿 per-call 結果，別讀 [lastError]/[lastRaw]/[lastUsage]（會 race）。
      */
-    override suspend fun translate(queries: List<String>): List<String> {
-        val r = translateDetailed(queries)
+    override suspend fun translate(queries: List<String>): List<String> =
+        translateWithOptions(queries, TranslationPromptOptions.EMPTY)
+
+    override suspend fun translateWithOptions(queries: List<String>, options: TranslationPromptOptions): List<String> {
+        val r = translateDetailedWithOptions(queries, options)
         lastRaw = r.raw
         lastError = r.error
+        if (!options.isEmpty() && r.error != null) error(r.error)
         return r.translations
     }
 
-    private fun buildMessages(queries: List<String>): JSONArray {
-        return JSONArray().apply {
-            TranslationPrompt.messages(queries, cfg).forEach {
-                put(msg(it.role, it.content))
+    private fun buildMessages(
+        queries: List<String>,
+        options: TranslationPromptOptions,
+    ): List<TranslationPrompt.Message> = TranslationPrompt.messages(queries, cfg, options)
+
+    /**
+     * Pure-Kotlin OpenAI-compatible request serializer (String / Boolean / Number / nested Map),
+     * keeping wire request construction independent of Android org.json stubs for JVM testing.
+     */
+    private fun encodeRequestJson(
+        model: String,
+        messages: List<TranslationPrompt.Message>,
+        params: Map<String, Any>,
+    ): String = buildString {
+        append('{')
+        append("\"model\":")
+        appendJsonString(model)
+        append(",\"messages\":[")
+        messages.forEachIndexed { index, message ->
+            if (index > 0) append(',')
+            append("{\"role\":")
+            appendJsonString(message.role)
+            append(",\"content\":")
+            appendJsonString(message.content)
+            append('}')
+        }
+        append("],\"stream\":false")
+        params.forEach { (k, v) ->
+            append(',')
+            appendJsonString(k)
+            append(':')
+            appendJsonValue(v)
+        }
+        append('}')
+    }
+
+    private fun StringBuilder.appendJsonValue(value: Any) {
+        when (value) {
+            is String -> appendJsonString(value)
+            is Boolean -> append(value)
+            is Double -> {
+                require(value.isFinite()) { "Non-finite JSON number" }
+                append(value)
             }
+            is Float -> {
+                require(value.isFinite()) { "Non-finite JSON number" }
+                append(value)
+            }
+            is Number -> append(value)
+            is Map<*, *> -> {
+                append('{')
+                var first = true
+                value.forEach { (k, v) ->
+                    if (k != null && v != null) {
+                        if (!first) append(',')
+                        first = false
+                        appendJsonString(k.toString())
+                        append(':')
+                        appendJsonValue(v)
+                    }
+                }
+                append('}')
+            }
+            else -> appendJsonString(value.toString())
         }
     }
 
-    private fun msg(role: String, content: String) =
-        JSONObject().put("role", role).put("content", content)
-
-    /**
-     * 映射層回傳的值 → JSON 可放的值。純量原樣，Map 遞迴成 [JSONObject]
-     *（巢狀物件的欄位確實存在，如 DeepSeek `thinking:{type:disabled}`、OpenRouter `reasoning:{effort:none}`）。
-     */
-    private fun toJson(v: Any): Any = when (v) {
-        is Map<*, *> -> JSONObject().apply {
-            v.forEach { (k, value) -> if (k != null && value != null) put(k.toString(), toJson(value)) }
+    private fun StringBuilder.appendJsonString(text: String) {
+        append('"')
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c == '"' -> append("\\\"")
+                c == '\\' -> append("\\\\")
+                c == '\b' -> append("\\b")
+                c == '\u000C' -> append("\\f")
+                c == '\n' -> append("\\n")
+                c == '\r' -> append("\\r")
+                c == '\t' -> append("\\t")
+                c < ' ' -> append("\\u").append(c.code.toString(16).padStart(4, '0'))
+                c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate() -> {
+                    append(c)
+                    append(text[i + 1])
+                    i += 2
+                    continue
+                }
+                c.isSurrogate() -> append("\\u").append(c.code.toString(16).padStart(4, '0'))
+                else -> append(c)
+            }
+            i++
         }
-        else -> v
+        append('"')
     }
 
     /**
@@ -168,63 +290,94 @@ class LlmTranslator(
      * **脫掉思考參數重送一次**。代價＝該次請求用該模型的預設思考行為（可能較慢/較貴），
      * 但「能翻」遠優於「整章 400」。純參數協商、不改語意；只重試一次、避免無限退讓。
      */
-    private suspend fun request(messages: JSONArray): Pair<String, Usage?> = retryTransientTranslationRequest {
-        requestCompatible(messages)
-    }
-
-    private suspend fun requestCompatible(messages: JSONArray): Pair<String, Usage?> {
-        val key = "${cfg.apiBase}|${cfg.provider}|${LlmProviders.migrateModel(cfg.provider, cfg.model)}"
-        // 已知會拒的組合直接不送（否則整章每頁都先白花一次 400）。跨頁、跨引擎重建都記得。
-        if (key in thinkingRejected) return requestOnce(messages, dropThinking = true)
-        return try {
-            requestOnce(messages, dropThinking = false)
-        } catch (e: HttpStatusFailure) {
-            if (!e.thinkingRejected) throw e
-            thinkingRejected.add(key)
-            Log.w(TAG, "Thinking parameter rejected; retrying without it")
-            requestOnce(messages, dropThinking = true)
+    private suspend fun request(messages: List<TranslationPrompt.Message>): Pair<String, Usage?> {
+        val validatedUrl = LlmProviders.validateLlmEndpointUrl(cfg.apiBase, cfg.provider, apiKey.isNotBlank())
+        val model = LlmProviders.migrateModel(cfg.provider, cfg.model).trim()
+        val key = "${validatedUrl.scheme}://${validatedUrl.host}:${validatedUrl.port}${validatedUrl.encodedPath}|${cfg.provider}|$model|${cfg.thinking}"
+        var params = LlmProviders.requestParams(cfg.provider, model, cfg.thinking, cfg.temperature)
+        if (isThinkingRejected(key)) params = params - THINKING_KEYS
+        var triedWithoutThinking = false
+        val result = retryTransientTranslationRequest {
+            try {
+                requestOnce(validatedUrl, messages, model, params)
+            } catch (e: HttpStatusFailure) {
+                if (!e.thinkingRejected || params.keys.none { it in THINKING_KEYS }) throw e
+                // Keep the negotiated parameters for any gateway retry of this same page.
+                params = params - THINKING_KEYS
+                triedWithoutThinking = true
+                runCatching { Log.w(TAG, "Thinking parameter rejected; retrying without it") }
+                requestOnce(validatedUrl, messages, model, params)
+            }
         }
+        if (triedWithoutThinking) rememberThinkingRejected(key)
+        return result
     }
 
     private suspend fun requestOnce(
-        messages: JSONArray,
-        dropThinking: Boolean,
+        validatedUrl: okhttp3.HttpUrl,
+        messages: List<TranslationPrompt.Message>,
+        model: String,
+        params: Map<String, Any>,
     ): Pair<String, Usage?> = withContext(Dispatchers.IO) {
-        // 退役 model 名稱遷移（見 LlmProviders.RETIRED_MODELS）：2026-07-24 DeepSeek 砍掉 deepseek-chat /
-        // deepseek-reasoner，舊設定送出去會 400。這裡就地換名 ⇒ 存著舊名稱的使用者不用手動改設定。
-        // 只認 provider id（custom/sakura 的同名模型不動）；除 model 外請求其餘欄位一字不動。
-        val model = LlmProviders.migrateModel(cfg.provider, cfg.model)
         // 其餘欄位（temperature、思考開關…）交給 per-provider/per-model 的相容映射（[ParamRule]）決定「送不送 /
         // 送什麼 / clamp 到哪」——各家能吃的欄位不一致（OpenAI reasoning 模型連 temperature 都拒收），
         // 照單全送就是 400。model/messages/stream 是每家共通的三件、固定組。
-        val json = JSONObject()
-            .put("model", model)
-            .put("messages", messages)
-            .put("stream", false)
-        LlmProviders.requestParams(cfg.provider, model, cfg.thinking, cfg.temperature)
-            .filterKeys { !(dropThinking && it in THINKING_KEYS) }
-            .forEach { (k, v) -> json.put(k, toJson(v)) }
-        val body = json.toString().toRequestBody("application/json".toMediaType())
+        val body = TranslationPostBody(encodeRequestJson(model, messages, params).encodeUtf8())
         val req = Request.Builder()
-            .url(cfg.apiBase)
+            .url(validatedUrl)
             .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
             .post(body)
             .build()
         val response = client.executeBounded(req)
         withInvalidTranslationResponse {
-            val obj = JSONObject(response)
+            val obj = parseLlmResponseObject(response)
             val usage = obj.optJSONObject("usage")?.let { u ->
                 Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0))
             }
             val choice = obj.getJSONArray("choices").getJSONObject(0)
-            // Some compatible servers omit finish_reason; an explicit non-stop reason is never complete.
-            val finish = choice.optString("finish_reason", "")
-            require(finish.isEmpty() || finish == "stop") { "Incomplete completion: $finish" }
+            // Some compatible servers omit finish_reason or return null; an explicit non-stop reason is never complete.
+            val finish = if (choice.isNull("finish_reason")) "" else choice.optString("finish_reason", "")
+            requireCompleteTranslationResponse(finish)
             val message = choice.getJSONObject("message")
             require(message.isNull("refusal") || message.optString("refusal").isBlank()) { "Translation refused" }
-            val content = message.getString("content")
+            val content = extractMessageContent(message)
             content to usage
         }
+    }
+
+    private fun extractMessageContent(message: JSONObject): String {
+        val raw = message.opt("content")
+        if (raw == null || raw === JSONObject.NULL) {
+            throw IllegalArgumentException("Missing translation content")
+        }
+        if (raw is String) return raw
+        if (raw is JSONArray) {
+            require(raw.length() > 0) { "Empty translation content parts" }
+            val out = StringBuilder()
+            var sawText = false
+            for (i in 0 until raw.length()) {
+                val part = raw.optJSONObject(i)
+                    ?: throw IllegalArgumentException("Malformed translation content part")
+                val type = part.opt("type") as? String
+                    ?: throw IllegalArgumentException("Missing content part type")
+                when (type) {
+                    "text", "output_text" -> {
+                        val chunk = part.opt("text") as? String
+                            ?: throw IllegalArgumentException("Missing text in content part")
+                        out.append(chunk)
+                        sawText = true
+                    }
+                    "thinking", "reasoning" -> {
+                        // Only leading reasoning parts are metadata, mirroring leading <think>.
+                        require(!sawText) { "Reasoning part after translation text" }
+                    }
+                    else -> throw IllegalArgumentException("Unsupported translation content part")
+                }
+            }
+            require(sawText) { "Missing text content part" }
+            return out.toString()
+        }
+        throw IllegalArgumentException("Unsupported translation content type")
     }
 
     companion object {
@@ -237,9 +390,23 @@ class LlmTranslator(
          * 已知「送思考參數就 400」的 provider|model（自癒重試學到的）。process 級、跨頁跨引擎重建共用
          * ⇒ 一章只白花第一次那一發。不落磁碟：各家改版後重開 app 會重新探一次、自動恢復送思考參數。
          */
-        private val thinkingRejected = java.util.Collections.newSetFromMap(
-            java.util.concurrent.ConcurrentHashMap<String, Boolean>(),
-        )
+        private const val MAX_THINKING_REJECTED_ENTRIES = 128
+
+        private val thinkingRejected = LinkedHashSet<String>()
+
+        internal fun isThinkingRejected(key: String): Boolean = synchronized(thinkingRejected) {
+            key in thinkingRejected
+        }
+
+        internal fun rememberThinkingRejected(key: String) = synchronized(thinkingRejected) {
+            thinkingRejected.remove(key)
+            while (thinkingRejected.size >= MAX_THINKING_REJECTED_ENTRIES) {
+                val oldest = thinkingRejected.iterator()
+                oldest.next()
+                oldest.remove()
+            }
+            thinkingRejected.add(key)
+        }
 
         /**
          * 這個 400 是不是「思考參數不被接受」？——比對各家實測訊息的共同字眼，寧可窄一點：
@@ -249,14 +416,62 @@ class LlmTranslator(
          * OpenAI reasoning 模型對取樣參數的「Unsupported parameter」。
          */
         internal fun isThinkingParamRejection(msg: String): Boolean {
-            if (!msg.startsWith("HTTP 400")) return false
-            val m = msg.lowercase()
+            if (!msg.startsWith("HTTP 400") && !msg.startsWith("HTTP 422")) return false
+            val m = msg.lowercase(java.util.Locale.ROOT)
             val mentionsThinking = listOf("thinking", "reasoning").any { it in m }
             val mentionsUnsupported = listOf(
-                "not supported", "unsupported", "not allowed",
-                "invalid", "unrecognized", "unknown",
+                "not supported",
+                "unsupported",
+                "not allowed",
+                "not permitted",
+                "unexpected",
+                "invalid",
+                "unrecognized",
+                "unknown",
             ).any { it in m }
             return mentionsThinking && mentionsUnsupported
+        }
+    }
+}
+
+internal class JsonNestingTooDeepException : IllegalArgumentException("JSON nesting too deep")
+
+internal fun parseLlmResponseObject(response: String): JSONObject {
+    val json = response.removePrefix("\uFEFF").trimEnd(' ', '\t', '\r', '\n')
+    checkJsonNestingDepth(json)
+    // Some JSONTokener implementations use NUL as their end-of-input sentinel.
+    if ('\u0000' in json) throw JSONException("Unexpected NUL in JSON response")
+    val tokens = JSONTokener(json)
+    val obj = JSONObject(tokens)
+    if (tokens.more()) throw JSONException("Trailing data after JSON response")
+    return obj
+}
+
+internal fun checkJsonNestingDepth(raw: String, maxDepth: Int = 64) {
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in 0 until raw.length) {
+        val c = raw[i]
+        if (inString) {
+            if (escaped) {
+                escaped = false
+            } else if (c == '\\') {
+                escaped = true
+            } else if (c == '"') {
+                inString = false
+            }
+        } else {
+            when (c) {
+                '"' -> inString = true
+                '{', '[' -> {
+                    depth++
+                    if (depth > maxDepth) {
+                        throw JsonNestingTooDeepException()
+                    }
+                }
+                '}', ']' -> if (depth > 0) depth--
+            }
         }
     }
 }

@@ -220,6 +220,39 @@ class VerticalBalloonGroupingTest {
 
     private fun rightRegions(): List<TextRegion> = Grouping.group(measuredLines().drop(2))
 
+    @Test fun intentionallyKeptColumnDoesNotSwallowAdjacentValidDialogueInWhiteBalloon() {
+        val lines = measuredLines().drop(2) // Two vertical columns inside the right white balloon.
+        val validCol = lines[0]
+        val excludedCol = lines[1].apply { text = "" }
+        val intentionallyKept = setOf(excludedCol)
+        val grouped = markIntentionallyKeptForGrouping(Grouping.group(lines), intentionallyKept)
+        val refined = TestImage().refine(grouped)
+        val selection = selectOcrRegions(refined, intentionallyKept)
+        assertEquals(2, refined.size)
+        assertEquals(listOf(validCol.text), selection.ready.map { it.sourceText })
+        assertEquals(1, selection.intentionallyKept.size)
+        assertTrue(selection.pending.isEmpty())
+
+        // Contrast: an unread blank line NOT in intentionallyKept still merges into a pending region.
+        val unreadGrouped = markIntentionallyKeptForGrouping(Grouping.group(lines), emptySet())
+        val unreadRefined = TestImage().refine(unreadGrouped)
+        assertEquals(1, unreadRefined.size)
+        assertEquals(1, selectOcrRegions(unreadRefined, emptySet()).pending.size)
+    }
+
+    @Test fun joinedRegionSnapsSubThreeDegreeAverageAngleToZeroLikeGrouping() {
+        val lines = measuredLines().drop(2)
+        // Average of 0f and 3.5f is 1.75f (< 3f deadband), which must snap to 0f so Korean horizontal
+        // bubble reflow and punctuation overhang cleanup remain active.
+        val regions = listOf(
+            TextRegion(listOf(lines[0]), "v", angle = 0f),
+            TextRegion(listOf(lines[1]), "v", angle = 3.5f),
+        )
+        val merged = TestImage().refine(regions)
+        assertEquals(1, merged.size)
+        assertEquals(0f, merged.single().angle, 0.0f)
+    }
+
     private class TestImage(
         private val open: Boolean = false,
         private val rectangular: Boolean = false,

@@ -46,22 +46,62 @@ object Yakuyomi {
         apiKey: String?,
         config: EngineConfig = EngineConfig(),
         typeface: Typeface? = null,
+    ): TranslationEngine = build(models, alphabet, apiKey, config, typeface, null)
+
+    /**
+     * Explicit diagnostics for this factory's owning [Ocr], using the supplied bounded collector.
+     * Returns the same owning [Pipeline] as [create]; ordinary construction records no OCR trace.
+     * The collector type carries the existing class-only internal API opt-in.
+     */
+    @OptIn(InternalEngineApi::class)
+    fun createWithOcrSelectionDiagnostics(
+        models: ModelSet,
+        alphabet: List<String>,
+        apiKey: String?,
+        diagnostics: OcrSelectionDiagnostics,
+        config: EngineConfig = EngineConfig(),
+        typeface: Typeface? = null,
+    ): TranslationEngine = build(models, alphabet, apiKey, config, typeface, diagnostics)
+
+    @OptIn(InternalEngineApi::class)
+    private fun build(
+        models: ModelSet,
+        alphabet: List<String>,
+        apiKey: String?,
+        config: EngineConfig,
+        typeface: Typeface?,
+        diagnostics: OcrSelectionDiagnostics?,
     ): TranslationEngine {
         // 三顆模型（偵測／OCR／去字）全 NCNN（產品 arm64、NCNN 必在；ORT 已整個從引擎拔除、LaMa 退役）。
         check(NcnnBackend.available) { "NCNN 原生庫未載入（arm64 應可用）" }
         EngineTrace.log("create.detector")
         return ConstructionResources().use { resources ->
-            val detector = resources.own(Detector(models.detectorNcnn ?: error("需 NCNN 偵測模型（.param）"), config.detector))
+            val layoutDetector = models.layoutNcnn?.let { layoutPath ->
+                EngineTrace.log("create.layout")
+                resources.own(AidokuLayoutDetector(layoutPath))
+            }
+            val detectorFlavor = if (layoutDetector != null) {
+                NcnnFlavor(numThreads = 1, serialize = false)
+            } else {
+                NcnnFlavor.DEFAULT
+            }
+            val detector = resources.own(Detector(models.detectorNcnn ?: error("需 NCNN 偵測模型（.param）"), config.detector, detectorFlavor))
             EngineTrace.log("create.ocr")
-            val ocr = resources.own(Ocr(models.ocr, alphabet, config.ocr))
-            // 去字兩門別（boxfill/aot）皆用同一顆 NCNN AOT 模型（boxfill 只平塗不跑它、但仍要載得起來）。
+            val ocr = resources.own(
+                if (diagnostics == null) {
+                    Ocr(models.ocr, alphabet, config.ocr, null, models.ngramBin)
+                } else {
+                    Ocr(models.ocr, alphabet, config.ocr, diagnostics, models.ngramBin)
+                },
+            )
             EngineTrace.log("create.inpainter")
-            val inpainter = resources.own(Inpainter(models.aotInpainterNcnn ?: error("需 NCNN AOT 去字模型（.param）"), config.inpainter))
+            val inpainter = resources.own(Inpainter(models.aotInpainterNcnn, config.inpainter, models.maskUnetNcnn))
             // null explicitly disables translation; an empty key supports unauthenticated local servers.
             val translator = apiKey?.let { resources.own(LlmTranslator(it, config.translator)) }
             EngineTrace.log("create.done")
             Pipeline(detector, ocr, translator, inpainter, config, typeface).also { pipeline ->
                 pipeline.takeOwnershipOfTranslator(translator)
+                pipeline.takeOwnershipOfLayoutDetector(layoutDetector)
                 resources.transfer()
             }
         }
@@ -90,30 +130,34 @@ object Yakuyomi {
             val tDet = System.nanoTime()
             val det = detector.detect(page)
             val detectMs = (System.nanoTime() - tDet) / 1e6
-            val clone = { det.lines.map { TextLine(it.quad, it.score) } } // recognize 就地寫 text → 每次跑用新副本
-            val perCandidate = mutableListOf<List<String>>()
-            val loadMs = mutableListOf<Double>()
-            val recognizeMs = mutableListOf<Double>()
-            val backends = mutableListOf<String>()
-            for (c in candidates) {
-                val tLoad = System.nanoTime()
-                val ocr = Ocr(c.modelPath, alphabet, c.config)
-                loadMs += (System.nanoTime() - tLoad) / 1e6
-                backends += ocr.backend
-                try {
-                    ocr.warmUp()
-                    ocr.recognize(page, clone())
-                    val lines = clone()
-                    val t0 = System.nanoTime()
-                    ocr.recognize(page, lines)
-                    recognizeMs += (System.nanoTime() - t0) / 1e6
-                    perCandidate += lines.map { it.text }
-                } finally {
-                    runCatching { ocr.close() }
+            try {
+                val clone = { det.lines.map { TextLine(it.quad, it.score) } } // recognize 就地寫 text → 每次跑用新副本
+                val perCandidate = mutableListOf<List<String>>()
+                val loadMs = mutableListOf<Double>()
+                val recognizeMs = mutableListOf<Double>()
+                val backends = mutableListOf<String>()
+                for (c in candidates) {
+                    val tLoad = System.nanoTime()
+                    val ocr = Ocr(c.modelPath, alphabet, c.config)
+                    loadMs += (System.nanoTime() - tLoad) / 1e6
+                    backends += ocr.backend
+                    try {
+                        ocr.warmUp()
+                        ocr.recognize(page, clone())
+                        val lines = clone()
+                        val t0 = System.nanoTime()
+                        ocr.recognize(page, lines)
+                        recognizeMs += (System.nanoTime() - t0) / 1e6
+                        perCandidate += lines.map { it.text }
+                    } finally {
+                        runCatching { ocr.close() }
+                    }
                 }
+                val rows = det.lines.indices.map { i -> perCandidate.map { it[i] } }
+                return OcrAbResult(candidates.map { it.label }, backends, rows, loadMs, recognizeMs, detectMs, det.lines.map { it.quad })
+            } finally {
+                det.textMask.recycle()
             }
-            val rows = det.lines.indices.map { i -> perCandidate.map { it[i] } }
-            return OcrAbResult(candidates.map { it.label }, backends, rows, loadMs, recognizeMs, detectMs, det.lines.map { it.quad })
         } finally {
             runCatching { detector.close() }
         }

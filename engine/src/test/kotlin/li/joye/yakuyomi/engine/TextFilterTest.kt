@@ -37,4 +37,12 @@ class TextFilterTest {
         assertEquals(1, kept.size)
         assertEquals("正常對白", kept[0].translatedText)
     }
+
+    @Test fun emptyFilterTextBehavesLikeNullInsteadOfMatchingEverything() {
+        val kept = TextFilter.apply(
+            listOf(region("こんにちは", "안녕하세요"), region("ありがとう", "고마워")),
+            filterText = "",
+        )
+        assertEquals(2, kept.size)
+    }
 }

@@ -1,6 +1,7 @@
 package li.joye.yakuyomi.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -152,6 +153,314 @@ class FlatBackgroundTest {
         assertTrue(bounds.containsPixel(6, 8))
         assertEquals(false, bounds.containsPixel(7, 8))
         assertEquals(false, bounds.containsPixel(6, 9))
+    }
+
+    @Test fun observeRowMatchesObserveBitForBitAcrossDimensionsMasksAlphaAndCorners() {
+        val dimensions = listOf(10 to 10, 40 to 41, 63 to 67, 96 to 96, 127 to 131, 211 to 199)
+        val collar = FlatBackgroundEvidence.COLLAR_PIXELS
+        for ((w, h) in dimensions) {
+            val scenarios: List<Pair<(Int, Int) -> Int, (Int, Int) -> Boolean>> = listOf(
+                // Clean flat white with dense masked glyphs
+                Pair(
+                    { x, y -> if (denseText(x, y, minOf(w, h), 5)) rgb(0, 0, 0) else rgb(255, 255, 255) },
+                    { x, y -> denseText(x, y, minOf(w, h), 5) },
+                ),
+                // Small JPEG noise within flat tolerance
+                Pair(
+                    { x, y ->
+                        val c = 252 + ((x * 7 + y * 13) % 4)
+                        rgb(c, c - 1, c)
+                    },
+                    { x, y -> x in 10 until w - 10 && y in 10 until h - 10 && (x + y) % 3 == 0 },
+                ),
+                // Shallow gradient (must reject identically)
+                Pair(
+                    { x, _ ->
+                        val c = 248 + x * 4 / maxOf(1, w - 1)
+                        rgb(c, c, c)
+                    },
+                    { _, _ -> false },
+                ),
+                // Semi-transparent pixels mixed with opaque
+                Pair(
+                    { x, y -> if ((x + y) % 11 == 0) 0xFEFFFFFF.toInt() else rgb(240, 242, 244) },
+                    { _, _ -> false },
+                ),
+                // Distinct pixels specifically inside all four collar x collar corners (H-01 parity)
+                Pair(
+                    { x, y ->
+                        when {
+                            x < collar && y < collar -> rgb(250, 251, 252)
+                            x >= w - collar && y < collar -> rgb(253, 250, 251)
+                            x < collar && y >= h - collar -> rgb(251, 253, 250)
+                            x >= w - collar && y >= h - collar -> rgb(252, 252, 254)
+                            else -> rgb(255, 255, 255)
+                        }
+                    },
+                    { _, _ -> false },
+                ),
+            )
+            for ((scenarioIdx, pair) in scenarios.withIndex()) {
+                val (colorFn, textFn) = pair
+                val byPixel = FlatBackgroundEvidence(w, h)
+                val byRow = FlatBackgroundEvidence(w, h)
+                val paddedOffset = 7
+                val rowPixels = IntArray(paddedOffset + w)
+                val rowText = IntArray(paddedOffset + w)
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val argb = colorFn(x, y)
+                        val isText = textFn(x, y)
+                        byPixel.observe(x, y, argb, isText)
+                        rowPixels[paddedOffset + x] = argb
+                        rowText[paddedOffset + x] = if (isText) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+                    }
+                    byRow.observeRow(y, rowPixels, rowText, paddedOffset)
+                }
+                // Out-of-bounds rows must be no-ops.
+                byRow.observeRow(-1, rowPixels, rowText, paddedOffset)
+                byRow.observeRow(h, rowPixels, rowText, paddedOffset)
+                val expected = byPixel.classify()
+                val actual = byRow.classify()
+                assertEquals("dim=${w}x$h scenario=$scenarioIdx", expected, actual)
+                if (expected != null && actual != null) {
+                    assertEquals(expected.color, actual.color)
+                    assertEquals(expected.channelStd.toRawBits(), actual.channelStd.toRawBits())
+                    assertEquals(expected.meanLum.toRawBits(), actual.meanLum.toRawBits())
+                }
+            }
+        }
+    }
+
+    @Test fun observeRowIncludesAllFourCollarCornersInOverallVarianceAndRejection() {
+        val w = 96
+        val h = 96
+        val collar = FlatBackgroundEvidence.COLLAR_PIXELS
+        val byPixel = FlatBackgroundEvidence(w, h)
+        val byRow = FlatBackgroundEvidence(w, h)
+        val pixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val inCorner = (x < collar || x >= w - collar) && (y < collar || y >= h - collar)
+            // Dark pixels strictly in the 4 collar corners must still raise overall std and reject flat fill.
+            if (inCorner) rgb(0, 0, 0) else rgb(255, 255, 255)
+        }
+        val text = IntArray(w * h) { 0xFF000000.toInt() }
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                byPixel.observe(x, y, pixels[y * w + x], false)
+            }
+            byRow.observeRow(y, pixels, text, y * w)
+        }
+        assertNull(byPixel.classify())
+        assertNull(byRow.classify())
+    }
+
+    @Test fun contourMoatTier2AcceptsBorderedWhiteOvalWhereRectangularEvidenceFails() {
+        val w = 120
+        val h = 120
+        val strokes = IntArray(w * h) { 0xFF000000.toInt() }
+        val page = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val inOuterFrame = x < 35 || x > 84 || y < 25 || y > 94
+            val onNearWall = x == 43 && y in 45..75 // 5px from leftmost stroke x=48
+            when {
+                inOuterFrame || onNearWall -> rgb(0, 0, 0)
+                x == 44 && y in 45..75 -> rgb(180, 180, 180) // monochrome AA next to wall
+                else -> rgb(255, 255, 255)
+            }
+        }
+        for (y in 40..79) {
+            for (x in listOf(48, 49, 50, 58, 59, 60, 68, 69, 70)) {
+                strokes[y * w + x] = 0xFFFFFFFF.toInt()
+                page[y * w + x] = rgb(0, 0, 0)
+            }
+        }
+        val rectangular = FlatBackgroundEvidence(w, h).apply {
+            for (y in 0 until h) observeRow(y, page, strokes, y * w)
+        }.classify()
+        assertNull("Rectangular collar pokes into dark outer frame and wall", rectangular)
+
+        val moat = classifyContourMoatFlatBackground(
+            pageArgb = page,
+            allTextMask = strokes,
+            regionStrokeMask = strokes,
+            roiWidth = w,
+            roiHeight = h,
+            roiPageLeft = 0,
+            roiPageTop = 0,
+            pageWidth = w,
+            pageHeight = h,
+            coreLeft = 44,
+            coreTop = 36,
+            coreRight = 76,
+            coreBottom = 84,
+        )
+        assertNotNull(moat)
+        assertTrue(moat!!.preserveDarkBorderAtOuterHalo)
+        assertEquals(rgb(255, 255, 255), moat.background.color)
+        assertEquals(0f, moat.background.channelStd, 0.001f)
+        assertEquals(255f, moat.background.meanLum, 0.001f)
+    }
+
+    @Test fun contourMoatTier1AcceptsFlatColoredBubbleWithStrokeAntialiasFringes() {
+        val w = 120
+        val h = 120
+        val fill = rgb(210, 232, 245)
+        val strokes = IntArray(w * h) { 0xFF000000.toInt() }
+        val page = IntArray(w * h) { fill }
+        for (y in 40..79) {
+            for (x in listOf(48, 49, 50, 58, 59, 60, 68, 69, 70)) {
+                strokes[y * w + x] = 0xFFFFFFFF.toInt()
+                page[y * w + x] = rgb(10, 10, 10)
+            }
+            // 1px unmasked anti-alias fringe around strokes stays inside inner radius=3.
+            for (x in listOf(47, 51, 57, 61, 67, 71)) {
+                page[y * w + x] = rgb(120, 130, 140)
+            }
+        }
+        val moat = classifyContourMoatFlatBackground(
+            pageArgb = page,
+            allTextMask = strokes,
+            regionStrokeMask = strokes,
+            roiWidth = w,
+            roiHeight = h,
+            roiPageLeft = 0,
+            roiPageTop = 0,
+            pageWidth = w,
+            pageHeight = h,
+            coreLeft = 44,
+            coreTop = 36,
+            coreRight = 76,
+            coreBottom = 84,
+        )
+        assertNotNull(moat)
+        assertFalse(moat!!.preserveDarkBorderAtOuterHalo)
+        assertEquals(fill, moat.background.color)
+        assertEquals(0f, moat.background.channelStd, 0.001f)
+    }
+
+    @Test fun contourMoatRejectsChromaticArtTextureGradientScreentoneSolidCoreEdgeAndAlpha() {
+        val w = 120
+        val h = 120
+        fun baseStrokes(): IntArray = IntArray(w * h) { 0xFF000000.toInt() }.apply {
+            for (y in 40..79) {
+                for (x in listOf(48, 49, 50, 58, 59, 60, 68, 69, 70)) {
+                    this[y * w + x] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+        fun classify(
+            page: IntArray,
+            allMask: IntArray = baseStrokes(),
+            regionMask: IntArray = allMask,
+            roiLeft: Int = 0,
+            roiTop: Int = 0,
+            pageW: Int = w,
+            pageH: Int = h,
+        ) = classifyContourMoatFlatBackground(
+            pageArgb = page,
+            allTextMask = allMask,
+            regionStrokeMask = regionMask,
+            roiWidth = w,
+            roiHeight = h,
+            roiPageLeft = roiLeft,
+            roiPageTop = roiTop,
+            pageWidth = pageW,
+            pageHeight = pageH,
+            coreLeft = 44,
+            coreTop = 36,
+            coreRight = 76,
+            coreBottom = 84,
+        )
+
+        // Single bright chromatic outlier pixel inside moat rejects Tier 2.
+        val chromatic = IntArray(w * h) { rgb(255, 255, 255) }
+        for (y in 45..75) chromatic[y * w + 43] = rgb(0, 0, 0)
+        chromatic[60 * w + 43] = rgb(210, 40, 40)
+        assertNull(classify(chromatic))
+
+        // Saturated dark chromatic pixel inside moat (max=110, chroma=70) still rejects Tier 2.
+        val saturatedDark = IntArray(w * h) { rgb(255, 255, 255) }
+        for (y in 45..75) saturatedDark[y * w + 43] = rgb(0, 0, 0)
+        saturatedDark[60 * w + 43] = rgb(110, 40, 40)
+        assertNull(classify(saturatedDark))
+
+        // Mild JPEG/AA tint on the dark balloon border (max=98 < 112, chroma=20 <= 32) is tolerated in Tier 2.
+        val darkBorderTint = IntArray(w * h) { rgb(255, 255, 255) }
+        for (y in 45..75) darkBorderTint[y * w + 43] = rgb(0, 0, 0)
+        darkBorderTint[60 * w + 43] = rgb(78, 85, 98)
+        val acceptedTint = classify(darkBorderTint)
+        assertNotNull(acceptedTint)
+        assertTrue(acceptedTint!!.preserveDarkBorderAtOuterHalo)
+        assertEquals(rgb(255, 255, 255), acceptedTint.background.color)
+
+        // Shallow gradient across the moat fails spatial agreement and std checks.
+        val gradient = IntArray(w * h) { idx ->
+            val x = idx % w
+            val c = (230 + (x - 40).coerceIn(0, 25)).coerceIn(0, 255)
+            rgb(c, c, c)
+        }
+        assertNull(classify(gradient))
+
+        // Monochrome screentone pattern (25% halftone dot coverage) inside moat fails both tiers.
+        val screentone = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if ((x % 2 == 0) && (y % 2 == 0)) rgb(60, 60, 60) else rgb(255, 255, 255)
+        }
+        assertNull(classify(screentone))
+
+        // Colored texture inside moat fails both tiers.
+        val coloredTexture = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if ((x + y) % 2 == 0) rgb(180, 200, 220) else rgb(220, 180, 200)
+        }
+        assertNull(classify(coloredTexture))
+
+        // Near-solid masked core fails interior support guard even on pure white.
+        val white = IntArray(w * h) { rgb(255, 255, 255) }
+        val solidCore = IntArray(w * h) { 0xFF000000.toInt() }.apply {
+            for (y in 36 until 84) {
+                for (x in 44 until 76) {
+                    this[y * w + x] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+        assertNull(classify(white, allMask = solidCore, regionMask = solidCore))
+
+        // Strokes clipped within CONTOUR_MOAT_OUTER_RADIUS of page edge fail closed.
+        val edgeStrokes = IntArray(w * h) { 0xFF000000.toInt() }.apply {
+            for (y in 40..79) {
+                for (x in listOf(3, 4, 5, 14, 15, 16)) {
+                    this[y * w + x] = 0xFFFFFFFF.toInt()
+                }
+            }
+        }
+        assertNull(
+            classifyContourMoatFlatBackground(
+                pageArgb = white,
+                allTextMask = edgeStrokes,
+                regionStrokeMask = edgeStrokes,
+                roiWidth = w,
+                roiHeight = h,
+                roiPageLeft = 0,
+                roiPageTop = 0,
+                pageWidth = w,
+                pageHeight = h,
+                coreLeft = 2,
+                coreTop = 36,
+                coreRight = 24,
+                coreBottom = 84,
+            ),
+        )
+
+        // Non-opaque original pixel inside outer dilation fails closed.
+        val semiTransparent = IntArray(w * h) { rgb(255, 255, 255) }
+        semiTransparent[50 * w + 49] = 0xFEFFFFFF.toInt()
+        assertNull(classify(semiTransparent))
     }
 
     private fun evidence(

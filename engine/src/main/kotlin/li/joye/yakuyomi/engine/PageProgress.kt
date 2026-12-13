@@ -1,5 +1,7 @@
 package li.joye.yakuyomi.engine
 
+import kotlin.math.abs
+
 /** Completion is per detected group; OCR failure and deliberate source preservation differ. */
 enum class RegionState { TRANSLATED, INTENTIONALLY_KEPT, OCR_PENDING }
 
@@ -71,7 +73,10 @@ data class PageProgress(
             lineCount += region.lines.size
             require(lineCount <= MAX_LINES) { "OCR progress has too many lines" }
             require(region.direction == "h" || region.direction == "v") { "Invalid region direction" }
-            require(listOf(region.angle, region.cx, region.cy, region.boxW, region.boxH).all { it.isFinite() }) {
+            require(
+                listOf(region.angle, region.cx, region.cy, region.boxW, region.boxH).all { it.isFinite() } &&
+                    (kotlin.math.abs(region.angle) < 1f || (region.boxW > 0f && region.boxH > 0f)),
+            ) {
                 "Invalid OCR region geometry"
             }
             region.lines.forEach { line ->
@@ -83,6 +88,17 @@ data class PageProgress(
                 require(line.score.isFinite() && (line.direction == "h" || line.direction == "v")) {
                     "Invalid OCR line metadata"
                 }
+            }
+            if (abs(region.angle) >= 1f) {
+                val points = region.lines.flatMap { it.quad }
+                val cx = points.sumOf { it.x.toDouble() }.div(points.size).toFloat()
+                val cy = points.sumOf { it.y.toDouble() }.div(points.size).toFloat()
+                val (boxW, boxH) = Grouping.orientedBox(points, cx, cy, region.angle)
+                // Schema 1 stores float coordinates. Allow subpixel rounding at the page scale.
+                val tolerance = maxOf(0.001f, 4 * Math.ulp(maxOf(width, height).toFloat()))
+                require(abs(region.cx - cx) <= tolerance && abs(region.cy - cy) <= tolerance &&
+                    abs(region.boxW - boxW) <= tolerance && abs(region.boxH - boxH) <= tolerance
+                ) { "Rotated OCR box does not match its lines" }
             }
             val unresolved = region.lines.any { it.text.isBlank() && !it.intentionallyKept }
             when (region.state) {
@@ -99,8 +115,10 @@ data class PageProgress(
 
     fun toTextRegions(): List<TextRegion> {
         validateFor(width, height)
-        return regions.map { it.toTextRegion() }
+        return toTextRegionsUnchecked()
     }
+
+    internal fun toTextRegionsUnchecked(): List<TextRegion> = regions.map { it.toTextRegion() }
 
     companion object {
         const val SCHEMA_VERSION = 1

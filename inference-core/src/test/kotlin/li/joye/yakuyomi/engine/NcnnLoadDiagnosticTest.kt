@@ -68,7 +68,7 @@ class NcnnLoadDiagnosticTest {
     @Test
     fun failedLoadRequiresPostDeleteObservationAndNeverClaimsAnOpenHandle() {
         val raw = load(loaded = false)
-        raw[3] = -3
+        raw[3] = 0
         raw[4] = -100
         raw[7] = 1
         raw[8] = 1
@@ -76,14 +76,64 @@ class NcnnLoadDiagnosticTest {
         assertFalse(report.loaded)
         assertTrue(report.usedExtendedOptions)
         assertTrue(report.winogradDisabled)
-        assertEquals(-3, report.paramResult)
+        assertEquals(0, report.paramResult)
         assertEquals(-100, report.modelResult)
-        assertEquals(NcnnLoadStage.AFTER_FAILED_DELETE, report.snapshots.last().stage)
+        assertEquals(
+            listOf(
+                NcnnLoadStage.BEFORE_NEW_NET,
+                NcnnLoadStage.AFTER_NEW_NET,
+                NcnnLoadStage.AFTER_CONFIG,
+                NcnnLoadStage.AFTER_LOAD_PARAM,
+                NcnnLoadStage.AFTER_LOAD_MODEL,
+                NcnnLoadStage.AFTER_FAILED_DELETE,
+            ),
+            report.snapshots.map { it.stage },
+        )
         assertNull(report.snapshots.last().options)
         rejects { NcnnLoadDiagnosticCodec.decodeLoad(raw, hasHandle = true) }
         rejects { NcnnLoadDiagnosticCodec.decodeLoad(load(), hasHandle = false) }
         val missingDelete = raw.copyOf().also { it[5] = 5 }
         rejects { NcnnLoadDiagnosticCodec.decodeLoad(missingDelete, hasHandle = false) }
+    }
+
+    @Test
+    fun failedParamLoadSkipsLoadModelAndRequiresFiveStageDeletedReport() {
+        val raw = load(loaded = false, paramFailed = true)
+        raw[3] = -3
+        raw[7] = 1
+        val report = NcnnLoadDiagnosticCodec.decodeLoad(raw, hasHandle = false)
+        assertFalse(report.loaded)
+        assertTrue(report.usedExtendedOptions)
+        assertFalse(report.winogradDisabled)
+        assertEquals(-3, report.paramResult)
+        assertEquals(NcnnLoadReport.MODEL_RESULT_SKIPPED, report.modelResult)
+        assertEquals(
+            listOf(
+                NcnnLoadStage.BEFORE_NEW_NET,
+                NcnnLoadStage.AFTER_NEW_NET,
+                NcnnLoadStage.AFTER_CONFIG,
+                NcnnLoadStage.AFTER_LOAD_PARAM,
+                NcnnLoadStage.AFTER_FAILED_DELETE,
+            ),
+            report.snapshots.map { it.stage },
+        )
+        assertNull(report.snapshots.last().options)
+        rejects { NcnnLoadDiagnosticCodec.decodeLoad(raw, hasHandle = true) }
+        // A param failure must report MODEL_RESULT_SKIPPED and never include AFTER_LOAD_MODEL.
+        rejects { NcnnLoadDiagnosticCodec.decodeLoad(raw.copyOf().also { it[4] = 0 }, hasHandle = false) }
+        rejects { NcnnLoadDiagnosticCodec.decodeLoad(raw.copyOf().also { it[4] = -1 }, hasHandle = false) }
+        rejects {
+            NcnnLoadDiagnosticCodec.decodeLoad(
+                load(loaded = false).also {
+                    it[3] = -3
+                    it[4] = NcnnLoadReport.MODEL_RESULT_SKIPPED.toLong()
+                },
+                hasHandle = false,
+            )
+        }
+        val afterDelete = NcnnLoadDiagnosticCodec.LOAD_HEADER_LONGS + 4 * NcnnLoadDiagnosticCodec.SAMPLE_LONGS
+        rejects { NcnnLoadDiagnosticCodec.decodeLoad(raw.copyOf().also { it[afterDelete + 8] = 1 }, hasHandle = false) }
+        rejects { NcnnLoadDiagnosticCodec.decodeLoad(raw.copyOf().also { it[it.lastIndex] = 1 }, hasHandle = false) }
     }
 
     @Test
@@ -547,20 +597,29 @@ class NcnnLoadDiagnosticTest {
             }
         }
 
-        private fun load(loaded: Boolean = true): LongArray =
+        private fun load(loaded: Boolean = true, paramFailed: Boolean = false): LongArray =
             LongArray(NcnnLoadDiagnosticCodec.LOAD_LONGS).also { raw ->
                 versions(raw)
-                raw[3] = if (loaded) 0 else -1
-                raw[4] = if (loaded) 0 else -1
-                raw[5] = if (loaded) 5 else 6
+                raw[3] = when {
+                    loaded -> 0
+                    paramFailed -> -1
+                    else -> 0
+                }
+                raw[4] = when {
+                    loaded -> 0
+                    paramFailed -> NcnnLoadReport.MODEL_RESULT_SKIPPED.toLong()
+                    else -> -1
+                }
+                val stages = buildList {
+                    add(NcnnLoadStage.BEFORE_NEW_NET)
+                    add(NcnnLoadStage.AFTER_NEW_NET)
+                    add(NcnnLoadStage.AFTER_CONFIG)
+                    add(NcnnLoadStage.AFTER_LOAD_PARAM)
+                    if (!paramFailed) add(NcnnLoadStage.AFTER_LOAD_MODEL)
+                    if (!loaded) add(NcnnLoadStage.AFTER_FAILED_DELETE)
+                }
+                raw[5] = stages.size.toLong()
                 raw[6] = if (loaded) 1 else 0
-                val stages = listOf(
-                    NcnnLoadStage.BEFORE_NEW_NET,
-                    NcnnLoadStage.AFTER_NEW_NET,
-                    NcnnLoadStage.AFTER_CONFIG,
-                    NcnnLoadStage.AFTER_LOAD_PARAM,
-                    NcnnLoadStage.AFTER_LOAD_MODEL,
-                ) + if (loaded) emptyList() else listOf(NcnnLoadStage.AFTER_FAILED_DELETE)
                 stages.forEachIndexed { index, stage ->
                     sample(
                         raw,

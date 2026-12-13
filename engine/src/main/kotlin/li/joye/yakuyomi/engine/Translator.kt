@@ -10,3 +10,8 @@ interface Translator {
 
     suspend fun translate(queries: List<String>): List<String>
 }
+
+interface PromptOptionsTranslator : Translator {
+    fun contextForOptions(options: TranslationPromptOptions): TranslationContext?
+    suspend fun translateWithOptions(queries: List<String>, options: TranslationPromptOptions): List<String>
+}

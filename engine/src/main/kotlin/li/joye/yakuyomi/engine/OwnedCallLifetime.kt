@@ -16,6 +16,8 @@ internal class OwnedCallLifetime(
     private var active = 0
     private var released = false
 
+    val isClosed: Boolean get() = synchronized(monitor) { closing }
+
     fun begin(): AutoCloseable? = synchronized(monitor) {
         if (closing) return@synchronized null
         check(active < Int.MAX_VALUE) { "Too many active translation calls" }

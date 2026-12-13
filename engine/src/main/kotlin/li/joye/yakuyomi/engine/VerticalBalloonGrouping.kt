@@ -29,6 +29,7 @@ internal fun refineVerticalBalloonGroups(
     readArgbRow: (x: Int, y: Int, pixels: IntArray) -> Unit,
     budget: VerticalGroupingBudget = VerticalGroupingBudget(),
     checkActive: () -> Unit = {},
+    readArgbRect: ((x: Int, y: Int, w: Int, h: Int, dst: IntArray) -> Unit)? = null,
 ): List<TextRegion> {
     if (width <= 0 || height <= 0 || regions.size < 2 || regions.size > budget.maxRegions ||
         budget.maxRoiPixels <= 0 || budget.maxReadPixels <= 0 || budget.maxVisitedPixels <= 0 ||
@@ -68,7 +69,7 @@ internal fun refineVerticalBalloonGroups(
                 (source.right.toLong() + pad).coerceAtMost(width.toLong()).toInt(),
                 (source.bottom.toLong() + pad).coerceAtMost(height.toLong()).toInt(),
             )
-            val image = WhiteComponentImage(roi, readArgbRow, work, checkActive)
+            val image = WhiteComponentImage(roi, readArgbRow, work, checkActive, readArgbRect)
             val collar = seedColumns.flatMap { it.collar() }
             if (collar.any { !image.isWhite(it.first, it.second) }) continue
             val component = image.component(collar.first().first, collar.first().second) ?: continue
@@ -185,7 +186,8 @@ private fun joinedRegion(regions: List<TextRegion>): TextRegion {
             .thenBy { line -> line.quad.minOf { it.y } },
     )
     val points = lines.flatMap { it.quad }
-    val angle = regions.sumOf { it.angle.toDouble() * it.lines.size }.div(lines.size).toFloat()
+    val rawAngle = regions.sumOf { it.angle.toDouble() * it.lines.size }.div(lines.size).toFloat()
+    val angle = if (abs(rawAngle) < 3f) 0f else rawAngle
     val cx = points.map { it.x }.average().toFloat()
     val cy = points.map { it.y }.average().toFloat()
     val radians = Math.toRadians(angle.toDouble())
@@ -221,6 +223,7 @@ private class WhiteComponentImage(
     readArgbRow: (Int, Int, IntArray) -> Unit,
     private val work: GroupingWork,
     private val checkActive: () -> Unit,
+    readArgbRect: ((Int, Int, Int, Int, IntArray) -> Unit)? = null,
 ) {
     private val width = roi.width
     private val height = roi.bottom - roi.top
@@ -233,21 +236,49 @@ private class WhiteComponentImage(
         val words = ((area + 63) / 64).toInt()
         white = LongArray(words)
         dark = LongArray(words)
-        val row = IntArray(width)
-        for (y in 0 until height) {
-            if (y % 32 == 0) checkActive()
-            readArgbRow(roi.left, roi.top + y, row)
-            for (x in row.indices) {
-                val pixel = row[x]
-                val alpha = pixel ushr 24
-                val r = pixel ushr 16 and 255
-                val g = pixel ushr 8 and 255
-                val b = pixel and 255
-                val maximum = max(r, max(g, b))
-                val minimum = min(r, min(g, b))
-                val index = y * width + x
-                if (alpha == 255 && minimum >= 245 && maximum - minimum <= 8) white.set(index)
-                if (alpha == 255 && maximum <= 128 && maximum - minimum <= 12) dark.set(index)
+        if (readArgbRect != null && width > 0 && height > 0) {
+            val chunkRows = minOf(64, height)
+            val chunk = IntArray(width * chunkRows)
+            var y = 0
+            while (y < height) {
+                checkActive()
+                val rows = minOf(chunkRows, height - y)
+                readArgbRect(roi.left, roi.top + y, width, rows, chunk)
+                for (dy in 0 until rows) {
+                    val rowBase = dy * width
+                    val dstBase = (y + dy) * width
+                    for (x in 0 until width) {
+                        val pixel = chunk[rowBase + x]
+                        val alpha = pixel ushr 24
+                        val r = pixel ushr 16 and 255
+                        val g = pixel ushr 8 and 255
+                        val b = pixel and 255
+                        val maximum = max(r, max(g, b))
+                        val minimum = min(r, min(g, b))
+                        val index = dstBase + x
+                        if (alpha == 255 && minimum >= 245 && maximum - minimum <= 8) white.set(index)
+                        if (alpha == 255 && maximum <= 128 && maximum - minimum <= 12) dark.set(index)
+                    }
+                }
+                y += rows
+            }
+        } else {
+            val row = IntArray(width)
+            for (y in 0 until height) {
+                if (y % 32 == 0) checkActive()
+                readArgbRow(roi.left, roi.top + y, row)
+                for (x in row.indices) {
+                    val pixel = row[x]
+                    val alpha = pixel ushr 24
+                    val r = pixel ushr 16 and 255
+                    val g = pixel ushr 8 and 255
+                    val b = pixel and 255
+                    val maximum = max(r, max(g, b))
+                    val minimum = min(r, min(g, b))
+                    val index = y * width + x
+                    if (alpha == 255 && minimum >= 245 && maximum - minimum <= 8) white.set(index)
+                    if (alpha == 255 && maximum <= 128 && maximum - minimum <= 12) dark.set(index)
+                }
             }
         }
     }
