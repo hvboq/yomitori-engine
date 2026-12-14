@@ -47,6 +47,7 @@ internal class PreparedParagraph(
     val cellOffsets: IntArray,
     val isBlank: BooleanArray,
     val legalBreak: BooleanArray,
+    val tidyLegalBreak: BooleanArray,
     val firstNonBlank: Int,
     val tailEnd: Int,
     val hangul: IntArray,
@@ -90,6 +91,7 @@ internal fun prepareParagraph(cells: List<String>): PreparedParagraph {
             cellOffsets = IntArray(1),
             isBlank = BooleanArray(0),
             legalBreak = BooleanArray(1) { true },
+            tidyLegalBreak = BooleanArray(1) { true },
             firstNonBlank = 0,
             tailEnd = 0,
             hangul = IntArray(1),
@@ -121,6 +123,7 @@ internal fun prepareParagraph(cells: List<String>): PreparedParagraph {
             cellOffsets = cellOffsets,
             isBlank = isBlank,
             legalBreak = BooleanArray(n + 1) { true },
+            tidyLegalBreak = BooleanArray(n + 1) { true },
             firstNonBlank = 0,
             tailEnd = 0,
             hangul = IntArray(1),
@@ -157,16 +160,150 @@ internal fun prepareParagraph(cells: List<String>): PreparedParagraph {
         }
         if (nextNonBlankBadStart) legalBreak[at] = false
     }
+    val tidyLegalBreak = computeTidyLegalBreaks(fullText, cellOffsets, isBlank, legalBreak, firstNonBlank, tailEnd)
     return PreparedParagraph(
         fullText = fullText,
         cellOffsets = cellOffsets,
         isBlank = isBlank,
         legalBreak = legalBreak,
+        tidyLegalBreak = tidyLegalBreak,
         firstNonBlank = firstNonBlank,
         tailEnd = tailEnd,
         hangul = hangul,
         finalWordStart = finalWordStart,
     )
+}
+
+private fun isTidyDotCluster(fullText: String, start: Int, end: Int): Boolean {
+    if (start >= end) return false
+    for (k in start until end) {
+        val c = fullText[k]
+        if (c != '.' && c != '…' && c != '‥') return false
+    }
+    return true
+}
+
+private fun isTidyMarkChar(c: Char): Boolean =
+    c.isWhitespace() || c in NO_LINE_START || c in NO_LINE_END || c == '"' || c == '\''
+
+private fun isTidyMarkCluster(fullText: String, start: Int, end: Int): Boolean {
+    if (start >= end) return true
+    for (k in start until end) {
+        if (!isTidyMarkChar(fullText[k])) return false
+    }
+    return true
+}
+
+private fun isTidyMarkString(cluster: String): Boolean = cluster.all(::isTidyMarkChar)
+
+private fun computeTidyLegalBreaks(
+    fullText: String,
+    cellOffsets: IntArray,
+    isBlank: BooleanArray,
+    legalBreak: BooleanArray,
+    firstNonBlank: Int,
+    tailEnd: Int,
+): BooleanArray {
+    val tidy = legalBreak.copyOf()
+    var pos = firstNonBlank
+    while (pos < tailEnd) {
+        while (pos < tailEnd && isBlank[pos]) pos++
+        if (pos >= tailEnd) break
+        val wStart = pos
+        while (pos < tailEnd && !isBlank[pos]) pos++
+        val wEnd = pos
+        val len = wEnd - wStart
+        if (len < 2) continue
+
+        val dots = BooleanArray(len)
+        val marks = BooleanArray(len)
+        val seg = IntArray(len)
+        val letters = ArrayList<Int>(4).apply { add(0) }
+        val boundaries = HashSet<Int>(4)
+        var nextSeg = 0
+        for (k in 0 until len) {
+            val s = cellOffsets[wStart + k]
+            val e = cellOffsets[wStart + k + 1]
+            dots[k] = isTidyDotCluster(fullText, s, e)
+            marks[k] = isTidyMarkCluster(fullText, s, e)
+            if (k > 0 && dots[k - 1] && !dots[k]) {
+                nextSeg++
+                letters.add(0)
+                boundaries.add(k)
+            }
+            seg[k] = nextSeg
+            if (!marks[k]) letters[nextSeg]++
+        }
+
+        val hasNonMarkFrom = BooleanArray(len)
+        var seenNonMarkAfter = false
+        for (k in len - 1 downTo 0) {
+            if (!marks[k]) seenNonMarkAfter = true
+            hasNonMarkFrom[k] = seenNonMarkAfter
+        }
+
+        val headInSeg = IntArray(letters.size)
+        if (!marks[0]) headInSeg[seg[0]]++
+        for (k in 1 until len) {
+            val cellPos = wStart + k
+            val strictBad = !legalBreak[cellPos]
+            val inDots = dots[k - 1] && dots[k]
+            val alone = !hasNonMarkFrom[k]
+            val run = seg[k - 1]
+            val total = letters[run]
+            val head = headInSeg[run]
+            val lone = seg[k] == run && total >= 2 && (head == 1 || total - head == 1)
+            val offBoundary = boundaries.isNotEmpty() && k !in boundaries
+            if (strictBad || inDots || alone || lone || offBoundary) {
+                tidy[cellPos] = false
+            }
+            if (!marks[k]) headInSeg[seg[k]]++
+        }
+    }
+    return tidy
+}
+
+internal fun countTidyBadLines(lines: List<String>): Int {
+    if (lines.size < 2) return 0
+    var lone = 0
+    var dotLed = 0
+    for (i in lines.indices) {
+        val line = lines[i]
+        val nonMarkCount = textClusters(line).count { !isTidyMarkString(it) }
+        if (nonMarkCount == 1) lone++
+        if (i > 0) {
+            val first = line.trimStart().firstOrNull()
+            if (first == '.' || first == '…' || first == '‥') dotLed++
+        }
+    }
+    return lone + dotLed
+}
+
+internal fun tidyWrapPreparedIfBetter(
+    prepared: PreparedText,
+    currentLines: List<String>,
+    maxWidth: Float,
+    measureRange: (String, Int, Int) -> Float,
+): List<String>? {
+    if (currentLines.size < 2 || maxWidth <= 0f || !maxWidth.isFinite()) return null
+    val currentBad = countTidyBadLines(currentLines)
+    if (currentBad == 0) return null
+    val candidateWrap = wrapPreparedMeasured(
+        prepared = prepared,
+        maxWidth = maxWidth,
+        measureRange = measureRange,
+        maxLinesLimit = currentLines.size,
+        balanceKorean = true,
+        tidy = true,
+    ) ?: return null
+    val candidate = candidateWrap.lines
+    if (candidate.size > currentLines.size) return null
+    if (countTidyBadLines(candidate) >= currentBad) return null
+    fun insideSpaces(ls: List<String>): Int = ls.sumOf { it.trim().count { c -> c == ' ' } }
+    val moreSplits = (candidate.size - currentLines.size) + (insideSpaces(candidate) - insideSpaces(currentLines)) > 0
+    if (moreSplits) return null
+    if (candidate.any { line -> line.isNotEmpty() && measureRange(line, 0, line.length) > maxWidth }) return null
+    return candidate
 }
 
 /**
@@ -196,6 +333,7 @@ internal fun wrapPreparedMeasured(
     measureRange: (String, Int, Int) -> Float,
     maxLinesLimit: Int = Int.MAX_VALUE,
     balanceKorean: Boolean = true,
+    tidy: Boolean = false,
 ): WrappedTranslation? {
     require(maxWidth.isFinite() && maxWidth > 0f)
     val paragraphCount = prepared.paragraphs.size
@@ -213,6 +351,7 @@ internal fun wrapPreparedMeasured(
             lines = lines,
             maxLinesLimit = remainingLimit,
             balanceKorean = balanceKorean,
+            tidy = tidy,
         )
         if (splits < 0) return null
         midWordSplits += splits
@@ -250,6 +389,7 @@ private fun wrapParagraphPrepared(
     lines: MutableList<String>,
     maxLinesLimit: Int,
     balanceKorean: Boolean,
+    tidy: Boolean = false,
 ): Int {
     val tailEnd = paragraph.tailEnd
     if (tailEnd == 0) {
@@ -261,6 +401,7 @@ private fun wrapParagraphPrepared(
     val cellOffsets = paragraph.cellOffsets
     val isBlank = paragraph.isBlank
     val legalBreak = paragraph.legalBreak
+    val activeBreak = if (tidy) paragraph.tidyLegalBreak else legalBreak
     val hangul = paragraph.hangul
     val firstNonBlank = paragraph.firstNonBlank
     val fullW = measureRange(fullText, cellOffsets[firstNonBlank], paragraph.trimmedCharEnd(firstNonBlank, tailEnd))
@@ -308,7 +449,7 @@ private fun wrapParagraphPrepared(
         }
         var wordBoundary = -1
         for (pos in end downTo start + 1) {
-            if (isBlank[pos] && legalBreak[pos]) {
+            if (isBlank[pos] && activeBreak[pos]) {
                 wordBoundary = pos
                 break
             }
@@ -318,7 +459,7 @@ private fun wrapParagraphPrepared(
         } else {
             var legalPos = -1
             for (pos in end downTo start + 1) {
-                if (legalBreak[pos]) {
+                if (activeBreak[pos]) {
                     legalPos = pos
                     break
                 }
@@ -329,7 +470,7 @@ private fun wrapParagraphPrepared(
             end = boundary
         } else {
             end = maxOf(start + 1, end)
-            while (end < tailEnd && !legalBreak[end]) end++
+            while (end < tailEnd && !activeBreak[end]) end++
         }
         if (wordBoundary < 0) {
             midWordSplits++
@@ -339,7 +480,7 @@ private fun wrapParagraphPrepared(
                 var bestSplit = -1
                 var bestDiff = Float.POSITIVE_INFINITY
                 for (split in start + 1 until end) {
-                    if (!legalBreak[split]) continue
+                    if (!activeBreak[split]) continue
                     if (hangul[start] - hangul[split] < 2 || hangul[split] < 2) continue
                     val w1 = measureRange(fullText, cellOffsets[start], paragraph.trimmedCharEnd(start, split))
                     if (!(w1 <= maxWidth)) continue

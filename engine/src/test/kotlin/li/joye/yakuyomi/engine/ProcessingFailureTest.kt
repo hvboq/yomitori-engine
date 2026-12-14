@@ -376,6 +376,38 @@ class ProcessingFailureTest {
         assertEquals(listOf(longInterior), parsed)
     }
 
+    @Test fun leftoverKanaSoundMarksAreDroppedOnNonJapaneseRepliesOnly() {
+        // Unconditional non-Japanese sanitization at parse time (Korean, English, Russian, Chinese).
+        assertEquals("못 참겠어…", sanitizeModelTranslationArtifacts("我慢できない…っ", "못 참겠어…っ", "Korean"))
+        assertEquals(
+            "마이히메 씨는 준비 운동 종료…",
+            sanitizeModelTranslationArtifacts("準備運動終了…っと", "마이히메 씨는 준비 운동 종료…っと", "Korean"),
+        )
+        assertEquals("싫어… 「すごい」라니", sanitizeModelTranslationArtifacts("嫌…っ", "싫어…っ 「すごい」라니", "Korean"))
+        assertEquals("No… don't…", sanitizeModelTranslationArtifacts("だめ…っ", "No… don't…っ", "English"))
+        assertEquals("Нет…", sanitizeModelTranslationArtifacts("だめ…っと", "Нет…っと", "Russian"))
+        assertEquals("不行…", sanitizeModelTranslationArtifacts("だめ…っ", "不行…っ", "Traditional Chinese"))
+        assertEquals("やめてっ", sanitizeModelTranslationArtifacts("やめてっ", "やめてっ", "Japanese"))
+        assertEquals("我們去霞ヶ關…", dropLeftoverKanaMarks("我們去霞ヶ關…っ"))
+        assertEquals("3ヶ月", dropLeftoverKanaMarks("3ヶ月"))
+
+        // Display-time heuristic also keeps Japanese text, mixed quotes, and Latin-with-Japanese replies.
+        assertEquals("마이히메 씨는 준비 운동 종료…", dropLeftoverKanaMarksForDisplay("마이히메 씨는 준비 운동 종료…っと"))
+        assertEquals("싫어… 「すごい」라니", dropLeftoverKanaMarksForDisplay("싫어…っ 「すごい」라니"))
+        assertEquals("No… don't…", dropLeftoverKanaMarksForDisplay("No… don't…っ"))
+        assertEquals("No way…", dropLeftoverKanaMarksForDisplay("No way…っ"))
+        assertEquals("LINEは3ヶ月", dropLeftoverKanaMarksForDisplay("LINEは3ヶ月"))
+        assertEquals("OKっす！", dropLeftoverKanaMarksForDisplay("OKっす！"))
+        assertEquals("ＯＫっす！", dropLeftoverKanaMarksForDisplay("ＯＫっす！"))
+        assertEquals("人々…っ", dropLeftoverKanaMarksForDisplay("人々…っ"))
+        assertEquals("〇〇っす", dropLeftoverKanaMarksForDisplay("〇〇っす"))
+        assertEquals("ｱｲｳっす", dropLeftoverKanaMarksForDisplay("ｱｲｳっす"))
+        assertEquals("やめてっ", dropLeftoverKanaMarksForDisplay("やめてっ"))
+        assertTrue(isJapaneseTargetLanguage("Japanese (casual)"))
+        assertTrue(isJapaneseTargetLanguage("日本語（口語）"))
+        assertFalse(isJapaneseTargetLanguage("Korean"))
+    }
+
     private companion object {
         const val SECRET = "synthetic-only-private-value"
     }

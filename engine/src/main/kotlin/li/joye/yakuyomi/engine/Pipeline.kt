@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.util.Log
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -219,6 +220,7 @@ class Pipeline(
                 var aidokuLayout: List<AidokuLayoutRegion> = emptyList()
                 var aidokuBlocks: List<AidokuBlock>? = null
                 var aidokuKeptBackgroundBlocks: List<AidokuBlock> = emptyList()
+                val regionReadings = IdentityHashMap<TextRegion, List<String>>()
                 val useAidokuV2 = previous == null &&
                     (ownedLayoutDetector != null || (ocr is Ocr && ocr.isAidokuPpocrv6))
 
@@ -312,8 +314,21 @@ class Pipeline(
                             layout = aidokuLayout,
                             direction = AidokuReadingDirection.RIGHT_TO_LEFT,
                         )
+                        val rubyRefinedBlocks = if (ocr is Ocr &&
+                            ocr.isAidokuPpocrv6 &&
+                            classifiedBlocks.any { it.readings.isNotEmpty() }
+                        ) {
+                            val rubyMinConf = minOf(0.30, cfg.ocr.minProb.toDouble())
+                            AidokuGrouping.rereadRuby(
+                                blocks = classifiedBlocks,
+                                lines = refinedLines,
+                                minConfidence = rubyMinConf,
+                            ) { polygon -> ocr.recognizeAidokuCharacters(input, polygon) }
+                        } else {
+                            classifiedBlocks
+                        }
                         val settledArtBlocks = settleAidokuBlocksCore(
-                            blocks = classifiedBlocks,
+                            blocks = rubyRefinedBlocks,
                             layout = aidokuLayout,
                             page = input.bitmap,
                         )
@@ -363,6 +378,9 @@ class Pipeline(
                             if (!translatable || (reg.x1 - reg.x0) < 8f || (reg.y1 - reg.y0) < 8f) {
                                 reg.preserveOriginal = true
                                 intentionallyKept += reg.lines
+                            }
+                            if (blk.readings.isNotEmpty()) {
+                                regionReadings[reg] = blk.readings
                             }
                             builtRegions.add(reg)
                         }
@@ -541,7 +559,11 @@ class Pipeline(
                         emptyList()
                     } else {
                         when (translator) {
-                            is LlmTranslator -> translator.translateDetailed(sources, options).let { result ->
+                            is LlmTranslator -> translator.translateDetailedWithReadings(
+                                queries = sources,
+                                options = options,
+                                readingsByRegion = textRegions.map { regionReadings[it].orEmpty() },
+                            ).let { result ->
                                 if (result.error != null) {
                                     runCatching { Log.e(TAG, "$stage failed: ${result.error}") }
                                     return@coroutineScope PageResult.Failed(

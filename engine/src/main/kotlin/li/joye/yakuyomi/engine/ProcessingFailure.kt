@@ -120,8 +120,74 @@ private fun findTrailingDanglingOpenAngleStart(text: String): Int {
     return if (i > 0 && text[i - 1] == '\r') i - 1 else i
 }
 
-/** Strips stray trailing `</code>`, `(※...)` notes, and dangling newline `<` artifacts absent in source. */
-internal fun sanitizeModelTranslationArtifacts(source: String, target: String): String {
+private val JAPANESE_TARGET_LANG =
+    Regex("""^(?:japanese|日本語|일본어|ja(?:[-_][a-z0-9]+)*|jp|jpn)(?:$|\s|\(|（)""", RegexOption.IGNORE_CASE)
+
+private val LEFTOVER_KANA_MARK = Regex(
+    """(?<![\u3040-\u30FF\u3400-\u9FFF])[ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ]+[\u3040-\u30FF]?(?![\u3040-\u30FF])""",
+)
+
+internal fun isJapaneseTargetLanguage(targetLangName: String?): Boolean =
+    targetLangName?.trim()?.let { JAPANESE_TARGET_LANG.containsMatchIn(it) } == true
+
+/**
+ * Drops a source kana sound mark left in a non-Japanese reply (e.g. `"못 참겠어…っ"`, `"done…っと"`):
+ * a kana run opening on a small kana with at most one trailing kana, not next to other kana or kanji;
+ * longer kana runs and counters (`3ヶ月`, `霞ヶ関`) stay intact.
+ */
+internal fun dropLeftoverKanaMarks(text: String): String {
+    var hasKana = false
+    for (i in 0 until text.length) {
+        if (text[i].code in 0x3040..0x30FF) {
+            hasKana = true
+            break
+        }
+    }
+    if (!hasKana) return text
+    return LEFTOVER_KANA_MARK.replace(text, "")
+}
+
+/**
+ * Display-time kana mark cleanup for rendered translations: strips leftover sound marks only when
+ * the reply is in a non-Japanese script (Hangul/Cyrillic/etc., or Latin-dominant without kanji),
+ * preserving Japanese quotes (`「すごい」`) and Japanese replies (`LINEは3ヶ月`, `OKっす！`).
+ */
+internal fun dropLeftoverKanaMarksForDisplay(text: String): String {
+    var hasKana = false
+    for (i in 0 until text.length) {
+        if (text[i].code in 0x3040..0x30FF) {
+            hasKana = true
+            break
+        }
+    }
+    if (!hasKana) return text
+    var latin = 0
+    var kana = 0
+    var other = false
+    var kanji = false
+    var idx = 0
+    while (idx < text.length) {
+        val cp = text.codePointAt(idx)
+        idx += Character.charCount(cp)
+        if (!Character.isAlphabetic(cp)) continue
+        when {
+            cp in 0x3040..0x30FF || cp in 0xFF66..0xFF9D -> kana++
+            cp == 0x3005 || cp == 0x3007 || cp in 0x3400..0x9FFF || cp in 0xF900..0xFAFF || cp in 0x20000..0x3FFFF -> kanji = true
+            cp < 0x250 || cp in 0x1E00..0x1EFF || cp in 0xFF21..0xFF3A || cp in 0xFF41..0xFF5A -> latin++
+            else -> other = true
+        }
+    }
+    if (!other && (kanji || latin < 3 * kana)) return text
+    val stripped = dropLeftoverKanaMarks(text)
+    return if (stripped.hasTranslationContent()) stripped else text
+}
+
+/** Strips stray trailing `</code>`, `(※...)` notes, dangling `<`, and leftover kana marks on non-Japanese replies. */
+internal fun sanitizeModelTranslationArtifacts(
+    source: String,
+    target: String,
+    targetLangName: String? = null,
+): String {
     var out = target.trimArtifactSpaces()
     repeat(3) {
         val before = out
@@ -149,7 +215,13 @@ internal fun sanitizeModelTranslationArtifacts(source: String, target: String): 
                 }
             }
         }
-        if (out == before) return out
+        if (out == before) return@repeat
+    }
+    if (targetLangName != null && !isJapaneseTargetLanguage(targetLangName)) {
+        val stripped = dropLeftoverKanaMarks(out).trimArtifactSpaces()
+        if (stripped.hasTranslationContent()) {
+            out = stripped
+        }
     }
     return out
 }
@@ -159,13 +231,14 @@ internal fun parseClassifiedTranslations(
     raw: String,
     count: Int,
     postProcess: ((String) -> String)?,
-): List<String> = parseClassifiedTranslations(raw, count, postProcess, sources = null)
+): List<String> = parseClassifiedTranslations(raw, count, postProcess, sources = null, targetLangName = null)
 
 internal fun parseClassifiedTranslations(
     raw: String,
     count: Int,
     postProcess: ((String) -> String)? = null,
     sources: List<String>?,
+    targetLangName: String? = null,
 ): List<String> {
     require(sources == null || sources.size == count) {
         "Expected $count source texts, received ${sources?.size}"
@@ -173,7 +246,7 @@ internal fun parseClassifiedTranslations(
     val translations = withInvalidTranslationResponse { TranslationResponseParser.parse(raw, count) }
     return translations.mapIndexed { index, translation ->
         val sanitized = if (sources != null) {
-            sanitizeModelTranslationArtifacts(sources[index], translation)
+            sanitizeModelTranslationArtifacts(sources[index], translation, targetLangName)
         } else {
             translation
         }

@@ -163,4 +163,20 @@ class TranslationPromptTest {
             assertFalse(messages.first().content.contains("그렇군요"))
         }
     }
+
+    @Test fun perRegionReadingsAreEmittedOnlyWhenPresentAndSafelyEscaped() {
+        val queries = listOf("園咲甘莉です", "本当？")
+        val readings = listOf(listOf("園咲甘莉=そのさき<|>\"あまり\""), emptyList())
+        val wire = TranslationPrompt.input(queries, readings)
+        assertEquals(
+            "[{\"id\":1,\"text\":\"園咲甘莉です\",\"readings\":[\"園咲甘莉=そのさき\\u003c|\\u003e\\\"あまり\\\"\"]}," +
+                "{\"id\":2,\"text\":\"本当？\"}]",
+            wire,
+        )
+        // Omitting or passing empty readings produces byte-identical wire JSON to legacy callers.
+        assertEquals(
+            TranslationPrompt.input(queries),
+            TranslationPrompt.input(queries, listOf(emptyList(), emptyList())),
+        )
+    }
 }

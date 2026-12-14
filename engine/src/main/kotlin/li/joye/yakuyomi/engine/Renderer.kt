@@ -105,7 +105,9 @@ object Renderer {
                 if (region.preserveOriginal) continue
                 val area = reflowByMember[index]
                 if (area != null && index !in reflowLeaders) continue
-                val text = area?.text ?: region.translatedText.ifBlank { region.sourceText }
+                val text = area?.text
+                    ?: region.translatedText.takeIf { it.isNotBlank() }?.let(::dropLeftoverKanaMarksForDisplay)
+                    ?: region.sourceText
                 if (text.isBlank()) continue
                 check(region.x1 - region.x0 >= 8f && region.y1 - region.y0 >= 8f) {
                     "Translation region is too small to render"
@@ -310,7 +312,7 @@ object Renderer {
             return trials.firstOrNull { scanner.isRectClear(it) } ?: box
         }
         val columns = regions.mapIndexedNotNull { index, region ->
-            val text = region.translatedText
+            val text = region.translatedText.takeIf { it.isNotBlank() }?.let(::dropLeftoverKanaMarksForDisplay).orEmpty()
             val rawBox = bounds(region, false)
             if (region.preserveOriginal || region.direction != "v" || abs(region.angle) >= 1f ||
                 !hasHangul(text) || rawBox.width < 8 || rawBox.bottom - rawBox.top < 8
@@ -1016,12 +1018,21 @@ object Renderer {
         // Preserve the existing final guard and precise error if neither layout can fit.
         val size = fitted ?: preferred
         configureSize(size)
-        val lines = bestWrap?.lines
+        val rawLines = bestWrap?.lines
             ?: cachedWrap?.takeIf {
                 cachedSize == size && cachedWrapRoom == wrapRoom && cachedPageWrap == pageWrap
             }?.lines
             ?: wrapPreparedMeasured(prepared, wrapWidth(size), measureRange, balanceKorean = true)!!.lines
         val lh = horizontalLineHeight(fill)
+        val lines = if (rawLines.size >= 2) {
+            tidyWrapPreparedIfBetter(prepared, rawLines, wrapWidth(size), measureRange)?.takeIf { candidate ->
+                candidate.size * lh <= rowRoom &&
+                    candidate.all { line -> fill.measureText(line) <= wrapRoom } &&
+                    fitsInk(candidate, includePage = true)
+            } ?: rawLines
+        } else {
+            rawLines
+        }
         val fm = fill.fontMetrics
         val tcx = (x0 + x1) / 2f
         var baseline = (y0 + y1) / 2f - lines.size * lh / 2f + (lh - fm.descent - fm.ascent) / 2f

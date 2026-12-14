@@ -136,7 +136,7 @@ class Ocr(
             } else {
                 null
             }
-            val lm = lmFile?.let(MangaNGram::fromFile)
+            val lm = lmFile?.let(::tryLoadOptionalNGram)
             // 進診斷紀錄（fork 的 TraceLog 收 EngineTrace）：無 adb 也能確認產品實際載的是哪份 param／精度組合
             EngineTrace.log("ocr.load $variant ${java.io.File(param).name} ppocr=$singleInputPpocrv6 lm=${lm != null} threads=$threads fp16=${cfg.ncnnFp16Storage}/${cfg.ncnnFp16Arith} cpuFp16=$cpuSupportsFp16")
             Log.i(TAG, "NCNN ocr loaded $param (ppocr=$singleInputPpocrv6 lm=${lm != null} threads=$threads fp16 storage=${cfg.ncnnFp16Storage} arith=${cfg.ncnnFp16Arith} cpuFp16=$cpuSupportsFp16 mixed=$mixed)")
@@ -416,6 +416,37 @@ class Ocr(
             }
         }
         accepted
+    }
+
+    /** Reads a single Aidoku V2 polygon crop with per-character CTC emission spans (used for S4 ruby reread). */
+    internal suspend fun recognizeAidokuCharacters(
+        input: AnalysisRgb,
+        polygon: List<Pt>,
+    ): AidokuPpocrRecognizer.CharacterRead? {
+        currentCoroutineContext().ensureActive()
+        val plan = AidokuPpocrRecognizer.plan(polygon) ?: return null
+        if (plan.resizedWidth <= 0) return null
+        val tensor = AidokuPpocrRecognizer.prepareFromBitmap(input.bitmap, plan) ?: return null
+        val topIds = IntArray(tensor.timeSteps * NcnnBackend.PPOCR_TOP_K)
+        val topProbs = FloatArray(tensor.timeSteps * NcnnBackend.PPOCR_TOP_K)
+        forwardPpocrTop4(
+            tensor.chw,
+            tensor.bucketWidth,
+            AidokuPpocrRecognizer.TARGET_HEIGHT,
+            tensor.timeSteps,
+            topIds,
+            topProbs,
+        )
+        return AidokuPpocrRecognizer.decodeTop4WithSpans(
+            topIds = topIds,
+            topProbs = topProbs,
+            timeSteps = tensor.timeSteps,
+            bucketWidth = tensor.bucketWidth,
+            resizedWidth = tensor.resizedWidth,
+            dictionary = ppocrDictionary,
+            languageModel = languageModel,
+            rotatedCounterClockwise = tensor.rotatedCounterClockwise,
+        )
     }
 
     private suspend fun recognizeAnalysisPpocr(
@@ -2237,3 +2268,16 @@ internal inline fun <T> finishOcrConstruction(owner: AutoCloseable, setup: () ->
         throw failure
     }
 }
+
+internal fun tryLoadOptionalNGram(file: java.io.File): MangaNGram? =
+    try {
+        MangaNGram.fromFile(file)
+    } catch (e: IllegalArgumentException) {
+        runCatching { Log.w("YakuyomiOcr", "Ignoring invalid optional OCR LM ${file.name}: ${e.message}") }
+        EngineTrace.log("ocr.lm.failed ${file.name} IllegalArgumentException")
+        null
+    } catch (e: java.io.IOException) {
+        runCatching { Log.w("YakuyomiOcr", "Ignoring unreadable optional OCR LM ${file.name}: ${e.message}") }
+        EngineTrace.log("ocr.lm.failed ${file.name} IOException")
+        null
+    }

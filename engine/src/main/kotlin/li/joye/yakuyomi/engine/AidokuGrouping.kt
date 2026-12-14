@@ -1,5 +1,7 @@
 package li.joye.yakuyomi.engine
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import li.joye.yakuyomi.engine.AidokuResources.toDoubleArray
 import li.joye.yakuyomi.engine.AidokuResources.toStringList
 import kotlin.math.abs
@@ -92,6 +94,7 @@ internal object AidokuGrouping {
                 measureBounds = measured,
                 detectedBalloon = balloon,
                 readingLines = rubyLines,
+                readings = grp.readingHints,
             )
         }
         return ordered(blocks, layout, pageWidth, pageHeight, raster, direction)
@@ -307,6 +310,7 @@ internal object AidokuGrouping {
                 parts[0].copy(
                     lines = parts.flatMap { it.lines },
                     readingLines = parts.flatMap { it.readingLines },
+                    readings = parts.flatMap { it.readings },
                     bounds = unionBounds,
                     polygon = unionBounds.corners(),
                     sourceText = joinedText(parts.map { it.sourceText }),
@@ -317,6 +321,96 @@ internal object AidokuGrouping {
             )
         }
         return ordered(out, layout, pageWidth, pageHeight, raster, direction)
+    }
+
+    /**
+     * S4 ruby pass over detected vertical ruby rails: expands the crop across its host kanji run
+     * and re-reads with CTC span alignment so short/clipped furigana gets full `"base=reading"` hints.
+     */
+    suspend fun rereadRuby(
+        blocks: List<AidokuBlock>,
+        lines: List<AidokuLine>,
+        minConfidence: Double = 0.30,
+        readCharacters: suspend (List<Pt>) -> AidokuPpocrRecognizer.CharacterRead?,
+    ): List<AidokuBlock> {
+        if (blocks.none { it.readings.isNotEmpty() }) return blocks
+        val usable = lines.filter { line ->
+            line.polygon.size >= 3 && line.polygon.all { it.x.isFinite() && it.y.isFinite() }
+        }
+        val inputs = usable.map { line ->
+            AidokuParagraphGrouping.Input(
+                polygon = line.polygon,
+                bounds = line.bounds,
+                vertical = line.vertical,
+                confidence = line.confidence.toDouble(),
+                source = line.text,
+            )
+        }
+        val crops = AidokuParagraphGrouping.rubyCrops(inputs)
+        if (crops.isEmpty()) return blocks
+
+        val readingsByBlock = blocks.map { it.readings.toMutableList() }
+        // Slots already reread so a block glossing the same kanji twice fills each in turn.
+        val taken = HashSet<Long>()
+        for (crop in crops) {
+            currentCoroutineContext().ensureActive()
+            val old = AidokuParagraphGrouping.rubyHint(inputs[crop.rail], inputs[crop.host]) ?: continue
+            val b = blocks.indexOfFirst { blk ->
+                blk.readingLines.any { it.polygon == usable[crop.rail].polygon }
+            }
+            if (b < 0) continue
+            val blockReadings = readingsByBlock[b]
+            val slot = blockReadings.indices.firstOrNull { idx ->
+                blockReadings[idx] == old && (((b.toLong() shl 32) or idx.toLong()) !in taken)
+            } ?: continue
+            taken.add((b.toLong() shl 32) or slot.toLong())
+
+            val c = crop.crop
+            if (c.height < 1.5 * c.width) continue
+            val polygon = listOf(
+                Pt(c.minX.toFloat(), c.minY.toFloat()),
+                Pt(c.maxX.toFloat(), c.minY.toFloat()),
+                Pt(c.maxX.toFloat(), c.maxY.toFloat()),
+                Pt(c.minX.toFloat(), c.maxY.toFloat()),
+            )
+            val result = readCharacters(polygon) ?: continue
+            if (!result.rotatedCounterClockwise) continue
+            val chars = result.characters.filter { !it.text.isBlank() }.toMutableList()
+            while (chars.isNotEmpty() && !AidokuParagraphGrouping.allCodePointsMatch(chars.first().text, AidokuParagraphGrouping::isRubyKana)) {
+                chars.removeAt(0)
+            }
+            while (chars.isNotEmpty() && !AidokuParagraphGrouping.allCodePointsMatch(chars.last().text, AidokuParagraphGrouping::isRubyKana)) {
+                chars.removeAt(chars.lastIndex)
+            }
+            if (chars.isEmpty()) continue
+            if (!chars.all { AidokuParagraphGrouping.allCodePointsMatch(it.text, AidokuParagraphGrouping::isRubyKana) }) continue
+            if (result.read.confidence < minConfidence) continue
+
+            val text = chars.joinToString("") { it.text }
+            val railCount = AidokuParagraphGrouping.nonWhitespaceScalarCount(inputs[crop.rail].source)
+            if (AidokuParagraphGrouping.nonWhitespaceScalarCount(text) < railCount) continue
+
+            val shortSide = min(c.width, c.height)
+            val pad = if (max(c.width, c.height) >= 1.5 * shortSide) shortSide / 20.0 else 0.0
+            val along = c.height + 2.0 * pad
+            val start = c.minY - pad + chars.first().spanStart * along - c.width / 2.0
+            val end = c.minY - pad + chars.last().spanEnd * along + c.width / 2.0
+            val low = min(max(c.minY, start), c.maxY)
+            val high = max(low, min(c.maxY, end))
+            val hint = AidokuParagraphGrouping.rubyHint(
+                rail = inputs[crop.rail],
+                host = inputs[crop.host],
+                reading = text,
+                spanStart = low,
+                spanEnd = high,
+            )
+            if (hint != null) {
+                blockReadings[slot] = hint
+            }
+        }
+        return blocks.mapIndexed { idx, blk ->
+            if (readingsByBlock[idx] == blk.readings) blk else blk.copy(readings = readingsByBlock[idx])
+        }
     }
 
     private data class CellBox(val x0: Int, val y0: Int, val x1: Int, val y1: Int)
@@ -617,6 +711,7 @@ internal object AidokuParagraphGrouping {
         val polygon: List<Pt>,
         val vertical: Boolean,
         val readings: List<Int> = emptyList(),
+        val readingHints: List<String> = emptyList(),
     )
 
     internal class Model(
@@ -738,7 +833,8 @@ internal object AidokuParagraphGrouping {
             val memberSet = members.toHashSet()
             val assembled = assemble(members, inputs)
             val attachedReadings = sortedRailKeys.filter { key -> memberSet.contains(rails[key]) }
-            assembled.copy(readings = attachedReadings)
+            val hints = attachedReadings.mapNotNull { key -> rubyHint(inputs[key], inputs[rails.getValue(key)]) }
+            assembled.copy(readings = attachedReadings, readingHints = hints)
         }
     }
 
@@ -1307,44 +1403,156 @@ internal object AidokuParagraphGrouping {
         return order
     }
 
-    private fun rubyRails(inputs: List<Input>): Map<Int, Int> {
-        fun isKanji(cp: Int): Boolean = cp in 0x3400..0x9FFF || cp in 0xF900..0xFAFF
+    internal data class RubyCrop(val rail: Int, val host: Int, val crop: AidokuRect)
+    private data class RubyAxes(val u0: Double, val u1: Double, val v0: Double, val v1: Double)
+
+    private fun isKanji(cp: Int): Boolean = cp in 0x3400..0x9FFF || cp in 0xF900..0xFAFF
+
+    private fun rubyAxes(r: AidokuRect, vertical: Boolean): RubyAxes =
+        if (vertical) RubyAxes(r.minX, r.maxX, r.minY, r.maxY) else RubyAxes(-r.maxY, -r.minY, r.minX, r.maxX)
+
+    private fun nonWhitespaceClusters(text: String): List<String> =
+        textClusters(text).filter { !it.isBlank() }
+
+    internal fun nonWhitespaceScalarCount(text: String): Int {
+        var count = 0
+        var idx = 0
+        while (idx < text.length) {
+            val cp = text.codePointAt(idx)
+            if (!Character.isWhitespace(cp)) count++
+            idx += Character.charCount(cp)
+        }
+        return count
+    }
+
+    internal fun rubyHint(
+        rail: Input,
+        host: Input,
+        reading: String? = null,
+        spanStart: Double? = null,
+        spanEnd: Double? = null,
+    ): String? {
+        val c = rubyAxes(AidokuRect.fromPoints(rail.polygon), vertical = host.vertical)
+        val h = rubyAxes(AidokuRect.fromPoints(host.polygon), vertical = host.vertical)
+        val v0 = spanStart ?: c.v0
+        val v1 = spanEnd ?: c.v1
+        val characters = nonWhitespaceClusters(host.source)
+        if (characters.isEmpty() || h.v1 <= h.v0) return null
+        val pitch = (h.v1 - h.v0) / characters.size.toDouble()
+        val overlapped = ArrayList<String>()
+        for (k in characters.indices) {
+            val top = h.v0 + k.toDouble() * pitch
+            if (min(top + pitch, v1) - max(top, v0) >= min(pitch, v1 - v0) / 4.0) {
+                overlapped.add(characters[k])
+            }
+        }
+        var first = 0
+        while (first < overlapped.size && !anyCodePointMatches(overlapped[first], ::isKanji)) first++
+        var last = overlapped.size - 1
+        while (last >= first && !anyCodePointMatches(overlapped[last], ::isKanji)) last--
+        if (first > last) return null
+        val base = overlapped.subList(first, last + 1).joinToString("")
+        return "$base=${reading ?: rail.source}"
+    }
+
+    internal fun rubyCrops(inputs: List<Input>): List<RubyCrop> {
+        val rails = rubyRails(inputs)
+        if (rails.isEmpty()) return emptyList()
+        val crops = ArrayList<RubyCrop>()
+        for (i in rails.keys.sorted()) {
+            val host = rails.getValue(i)
+            if (!inputs[host].vertical) continue
+            val c = AidokuRect.fromPoints(inputs[i].polygon)
+            val h = AidokuRect.fromPoints(inputs[host].polygon)
+            val characters = nonWhitespaceClusters(inputs[host].source)
+            if (characters.isEmpty() || h.height <= 0.0) continue
+            val pitch = h.height / characters.size.toDouble()
+            fun cells(r: AidokuRect): List<Int> {
+                val out = ArrayList<Int>()
+                for (k in characters.indices) {
+                    val top = h.minY + k.toDouble() * pitch
+                    if (min(top + pitch, r.maxY) - max(top, r.minY) >= min(pitch, r.height) / 4.0) {
+                        out.add(k)
+                    }
+                }
+                return out
+            }
+            val isKanjiArr = BooleanArray(characters.size) { k -> anyCodePointMatches(characters[k], ::isKanji) }
+            val taken = HashSet<Int>()
+            for ((otherRail, otherHost) in rails) {
+                if (otherRail != i && otherHost == host) {
+                    taken.addAll(cells(AidokuRect.fromPoints(inputs[otherRail].polygon)))
+                }
+            }
+            val own = cells(c).filter { isKanjiArr[it] && it !in taken }
+            if (own.isEmpty()) continue
+            var first = own.min()
+            var last = own.max()
+            while (first > 0 && isKanjiArr[first - 1] && (first - 1) !in taken) first--
+            while (last + 1 < characters.size && isKanjiArr[last + 1] && (last + 1) !in taken) last++
+            val top = min(c.minY, h.minY + (first.toDouble() - 0.25) * pitch)
+            val bottom = max(c.maxY, h.minY + (last.toDouble() + 1.25) * pitch)
+            crops.add(RubyCrop(rail = i, host = host, crop = AidokuRect(c.minX, top, c.maxX, bottom)))
+        }
+        return crops
+    }
+
+    internal fun rubyRails(inputs: List<Input>): Map<Int, Int> {
         val boxes = inputs.map { AidokuRect.fromPoints(it.polygon) }
         val rails = HashMap<Int, Int>()
         for (i in inputs.indices) {
             val rail = inputs[i]
-            if (!rail.vertical) continue
-            val c = boxes[i]
-            if (c.height <= c.width || rail.source.isEmpty()) continue
-            if (!allCodePointsMatch(rail.source, AidokuRoleFilter::isKana)) continue
+            val vertical = rail.vertical
+            val c = rubyAxes(boxes[i], vertical = vertical)
+            val railWidth = c.u1 - c.u0
+            if (c.v1 - c.v0 <= railWidth || rail.source.isEmpty()) continue
+            if (!allCodePointsMatch(rail.source, AidokuParagraphGrouping::isRubyKana)) continue
+            val railChars = nonWhitespaceScalarCount(rail.source)
+            if (railChars == 0) continue
 
             val hosts = inputs.indices.filter { j ->
-                val h = boxes[j]
-                val size = h.width
-                val gap = c.minX - h.maxX
-                j != i && inputs[j].vertical && h.height > size && c.width * 1.5 <= size &&
+                val h = rubyAxes(boxes[j], vertical = vertical)
+                val size = h.u1 - h.u0
+                val gap = c.u0 - h.u1
+                j != i && inputs[j].vertical == vertical && h.v1 - h.v0 > size && railWidth * 1.5 <= size &&
                     anyCodePointMatches(inputs[j].source, ::isKanji) &&
                     gap >= -size / 4.0 && gap <= size / 2.0 &&
-                    c.minY >= h.minY - size / 4.0 && c.maxY <= h.maxY + size / 4.0
+                    c.v0 >= h.v0 - size / 4.0 && c.v1 <= h.v1 + size / 4.0
             }
             if (hosts.size != 1) continue
             val host = hosts[0]
+            val hAxes = rubyAxes(boxes[host], vertical = vertical)
+            val hostCharacters = nonWhitespaceClusters(inputs[host].source).size
+            if ((c.v1 - c.v0) / railChars.toDouble() >
+                0.8 * (hAxes.v1 - hAxes.v0) / max(1, hostCharacters).toDouble()
+            ) {
+                continue
+            }
             val continues = inputs.indices.any { j ->
-                val p = boxes[j]
-                val glyph = min(c.width, p.width)
-                val gap = max(c.minY, p.minY) - min(c.maxY, p.maxY)
-                j != i && j != host && inputs[j].vertical &&
-                    max(c.width, p.width) >= boxes[host].width * 0.75 &&
-                    max(c.width, p.width) <= glyph * 1.8 &&
-                    abs(c.midX - p.midX) <= glyph / 2.0 &&
-                    gap >= -min(c.height, p.height) / 4.0 && gap <= glyph * 0.75
+                val p = rubyAxes(boxes[j], vertical = vertical)
+                val across = p.u1 - p.u0
+                val glyph = min(railWidth, across)
+                val gap = max(c.v0, p.v0) - min(c.v1, p.v1)
+                j != i && j != host && inputs[j].vertical == vertical &&
+                    max(railWidth, across) >= (hAxes.u1 - hAxes.u0) * 0.75 &&
+                    max(railWidth, across) <= glyph * 1.8 &&
+                    abs((c.u0 + c.u1) / 2.0 - (p.u0 + p.u1) / 2.0) <= glyph / 2.0 &&
+                    gap >= -min(c.v1 - c.v0, p.v1 - p.v0) / 4.0 && gap <= glyph * 0.75
             }
             if (!continues) rails[i] = host
         }
         return rails
     }
 
-    private inline fun allCodePointsMatch(text: String, predicate: (Int) -> Boolean): Boolean {
+    internal fun isRubyKana(cp: Int): Boolean =
+        cp in 0x3041..0x3096 ||
+            cp in 0x309D..0x309F ||
+            cp in 0x30A1..0x30FA ||
+            cp in 0x30FC..0x30FF ||
+            cp in 0x31F0..0x31FF ||
+            cp in 0xFF66..0xFF9D
+
+    internal inline fun allCodePointsMatch(text: String, predicate: (Int) -> Boolean): Boolean {
         var idx = 0
         while (idx < text.length) {
             val cp = text.codePointAt(idx)
@@ -1354,7 +1562,7 @@ internal object AidokuParagraphGrouping {
         return text.isNotEmpty()
     }
 
-    private inline fun anyCodePointMatches(text: String, predicate: (Int) -> Boolean): Boolean {
+    internal inline fun anyCodePointMatches(text: String, predicate: (Int) -> Boolean): Boolean {
         var idx = 0
         while (idx < text.length) {
             val cp = text.codePointAt(idx)

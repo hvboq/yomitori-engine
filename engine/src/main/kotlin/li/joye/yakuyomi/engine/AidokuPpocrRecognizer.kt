@@ -60,6 +60,18 @@ internal object AidokuPpocrRecognizer {
         val confidence: Double,
     )
 
+    data class EmittedCharacter(
+        val text: String,
+        val spanStart: Double,
+        val spanEnd: Double,
+    )
+
+    data class CharacterRead(
+        val read: DecodedRead,
+        val characters: List<EmittedCharacter>,
+        val rotatedCounterClockwise: Boolean = true,
+    )
+
     /** Builds Aidoku's manga recognition crop plan for a raw detector/assembled polygon. */
     fun plan(polygon: List<Pt>): CropPlan? {
         if (polygon.size < 2 || polygon.any { !it.x.isFinite() || !it.y.isFinite() }) return null
@@ -291,7 +303,58 @@ internal object AidokuPpocrRecognizer {
         timeSteps: Int,
         dictionary: List<String>,
         languageModel: MangaNGram? = null,
-    ): DecodedRead {
+    ): DecodedRead = decodeTop4WithTokens(topIds, topProbs, timeSteps, dictionary, languageModel).first
+
+    fun decodeTop4WithSpans(
+        topIds: IntArray,
+        topProbs: FloatArray,
+        timeSteps: Int,
+        bucketWidth: Int,
+        resizedWidth: Int,
+        dictionary: List<String>,
+        languageModel: MangaNGram? = null,
+        rotatedCounterClockwise: Boolean = true,
+    ): CharacterRead {
+        val (read, tokens) = decodeTop4WithTokens(topIds, topProbs, timeSteps, dictionary, languageModel)
+        if (resizedWidth <= 0 || tokens.isEmpty() || bucketWidth <= 0) {
+            return CharacterRead(read, emptyList(), rotatedCounterClockwise)
+        }
+        val runs = ArrayList<IntRange>(tokens.size)
+        var prevIdx = -1
+        for (step in 0 until timeSteps) {
+            val idx = topIds[step * NcnnBackend.PPOCR_TOP_K]
+            if (idx > 0) {
+                if (idx == prevIdx && runs.isNotEmpty()) {
+                    val last = runs[runs.lastIndex]
+                    runs[runs.lastIndex] = last.first..step
+                } else {
+                    runs.add(step..step)
+                }
+            }
+            prevIdx = idx
+        }
+        if (tokens.size != runs.size) {
+            return CharacterRead(read, emptyList(), rotatedCounterClockwise)
+        }
+        val columns = bucketWidth.toDouble() / timeSteps.toDouble()
+        val width = resizedWidth.toDouble()
+        val emitted = ArrayList<EmittedCharacter>(runs.size)
+        for (i in runs.indices) {
+            val run = runs[i]
+            val start = min(1.0, run.first.toDouble() * columns / width)
+            val end = min(1.0, (run.last + 1).toDouble() * columns / width)
+            emitted.add(EmittedCharacter(tokens[i], start, end))
+        }
+        return CharacterRead(read, emitted, rotatedCounterClockwise)
+    }
+
+    private fun decodeTop4WithTokens(
+        topIds: IntArray,
+        topProbs: FloatArray,
+        timeSteps: Int,
+        dictionary: List<String>,
+        languageModel: MangaNGram? = null,
+    ): Pair<DecodedRead, List<String>> {
         require(timeSteps in 1..400 && dictionary.isNotEmpty()) {
             "Invalid PP-OCRv6 CTC decode shape: timeSteps=$timeSteps dict=${dictionary.size}"
         }
@@ -301,6 +364,7 @@ internal object AidokuPpocrRecognizer {
 
         // First-emission greedy collapse.
         var prevIdx = -1
+        val greedyTokens = ArrayList<String>()
         val sb = StringBuilder()
         var confSum = 0.0
         var tokenCount = 0
@@ -312,19 +376,21 @@ internal object AidokuPpocrRecognizer {
                 "Malformed PP-OCRv6 CTC step=$step idx=$idx prob=$prob dict=${dictionary.size}"
             }
             if (idx > 0 && idx != prevIdx) {
-                sb.append(dictionary[idx - 1])
+                val tok = dictionary[idx - 1]
+                greedyTokens.add(tok)
+                sb.append(tok)
                 confSum += prob.toDouble()
                 tokenCount++
             }
             prevIdx = idx
         }
         if (tokenCount == 0) {
-            return DecodedRead("", 0.0)
+            return DecodedRead("", 0.0) to emptyList()
         }
         val visualConfidence = confSum / tokenCount.toDouble()
         val greedyText = sb.toString()
         if (languageModel == null) {
-            return DecodedRead(greedyText, visualConfidence)
+            return DecodedRead(greedyText, visualConfidence) to greedyTokens
         }
 
         // Build per-emitted-token top-4 candidate lists from the strongest emission frame in each run.
@@ -361,17 +427,21 @@ internal object AidokuPpocrRecognizer {
             prevIdx = idx
         }
         if (candidates.size != tokenCount) {
-            return DecodedRead(greedyText, visualConfidence)
+            return DecodedRead(greedyText, visualConfidence) to greedyTokens
         }
         val correction = languageModel.correct(candidates)
         if (correction.changedTokens <= 0) {
-            return DecodedRead(greedyText, visualConfidence)
+            return DecodedRead(greedyText, visualConfidence) to greedyTokens
         }
+        val correctedTokens = ArrayList<String>(correction.choices.size)
         val correctedText = buildString(greedyText.length) {
-            for (c in correction.choices) append(c.text)
+            for (c in correction.choices) {
+                correctedTokens.add(c.text)
+                append(c.text)
+            }
         }
         // Visual acceptance confidence is preserved unchanged.
-        return DecodedRead(correctedText, visualConfidence)
+        return DecodedRead(correctedText, visualConfidence) to correctedTokens
     }
 
     private fun makeQuad(polygon: List<Pt>): Array<Pt>? {

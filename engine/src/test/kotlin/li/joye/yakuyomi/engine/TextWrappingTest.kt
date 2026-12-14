@@ -387,4 +387,51 @@ class TextWrappingTest {
             }
         }
     }
+
+    @Test fun tidyRewrapEliminatesLoneWordEndsAndSplitsAfterDotRunsWithoutSplittingMoreWords() {
+        val measureRange: (String, Int, Int) -> Float = { s, a, b -> width(s.substring(a, b)) }
+
+        // Dotted word breaks cleanly right after ellipsis/dot run instead of mid-syllable or dot-led line.
+        val dotted = "죄송했습니다...그만"
+        val dottedPrep = prepareTranslationText(dotted)
+        val initialDotted = wrapPreparedMeasured(dottedPrep, 9f, measureRange, balanceKorean = true)!!
+        assertEquals(listOf("죄송했습니다...", "그만"), initialDotted.lines)
+
+        // Force a bad dot-led or lone-letter line and verify tidyWrapPreparedIfBetter cleans it without adding lines.
+        val badDotted = listOf("죄송했습니다", "...그만")
+        assertEquals(1, countTidyBadLines(badDotted))
+        val tidiedDotted = tidyWrapPreparedIfBetter(dottedPrep, badDotted, 9f, measureRange)
+        assertEquals(listOf("죄송했습니다...", "그만"), tidiedDotted)
+        assertEquals(0, countTidyBadLines(tidiedDotted!!))
+
+        // Word with trailing lone letter ("안 / 녕하세요" or "안녕하세 / 요") rewraps to balanced 2+2+... split.
+        val longWord = "안녕하세요"
+        val wordPrep = prepareTranslationText(longWord)
+        val badLone = listOf("안녕하세", "요")
+        assertEquals(1, countTidyBadLines(badLone))
+        val tidiedWord = tidyWrapPreparedIfBetter(wordPrep, badLone, 4f, measureRange)!!
+        assertEquals(2, tidiedWord.size)
+        assertTrue(tidiedWord.all { it.length >= 2 })
+        assertEquals(0, countTidyBadLines(tidiedWord))
+
+        // Reject tidy candidate when it splits an additional space-separated word ("채취하도록 하자" stays whole).
+        val twoWords = "네! 채취하도록 하자"
+        val twoPrep = prepareTranslationText(twoWords)
+        val noExtraSplitInput = listOf("네!", "채취하도록 하자")
+        // Already zero bad lines, plus even if preceded by lone token it never introduces extra word split:
+        assertEquals(null, tidyWrapPreparedIfBetter(twoPrep, noExtraSplitInput, 8f, measureRange))
+
+        val loneLeader = "아! 채취하도록 하자"
+        val lonePrep = prepareTranslationText(loneLeader)
+        val forcedBad = listOf("아!", "채취하도록 하자")
+        assertEquals(1, countTidyBadLines(forcedBad))
+        // At narrow width where tidy would have to split "채취하도록" into "채취하 / 도록", moreSplits rejects it.
+        assertEquals(null, tidyWrapPreparedIfBetter(lonePrep, forcedBad, 6f, measureRange))
+
+        // Reject tidy candidate when keeping an ellipsis attached makes a line wider than maxWidth ("가나다..." = 6 > 5).
+        val overflowText = "가나다...마바"
+        val overflowPrep = prepareTranslationText(overflowText)
+        val badOverflow = listOf("가나다", "...마바")
+        assertEquals(null, tidyWrapPreparedIfBetter(overflowPrep, badOverflow, 5f, measureRange))
+    }
 }

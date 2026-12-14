@@ -69,6 +69,7 @@ data class AidokuBlock(
     val measureBounds: AidokuRect? = null,
     val detectedBalloon: AidokuRect? = null,
     val readingLines: List<AidokuLine> = emptyList(),
+    val readings: List<String> = emptyList(),
 ) {
     val erasableLines: List<AidokuLine>
         get() = if (readingLines.isEmpty()) lines else lines + readingLines

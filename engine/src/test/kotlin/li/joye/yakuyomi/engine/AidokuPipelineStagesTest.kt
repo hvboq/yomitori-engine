@@ -1,6 +1,7 @@
 package li.joye.yakuyomi.engine
 
 import kotlin.random.Random
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -424,5 +425,210 @@ class AidokuPipelineStagesTest {
         val hostExtras = extraAllow[hostReg]
         assertNotNull(hostExtras)
         assertTrue(hostExtras!!.any { it.left <= 166 && it.right >= 192 })
+    }
+
+    @Test
+    fun s4DetectsHorizontalRubyOverKanjiAndKeepsFullSizeKanaColumnAsDialogue() {
+        // Horizontal ruby: a small kana row just above a kanji row attaches as "base=reading".
+        val hostH = makeLine(0, 100.0, 100.0, 500.0, 140.0, text = "青山素子です", vertical = false)
+        val rubyH = makeLine(1, 100.0, 82.0, 230.0, 100.0, text = "あおやま", vertical = false)
+        val blocksH = AidokuGrouping.group(listOf(hostH, rubyH), emptyList(), 1000.0, 1400.0)
+        assertEquals(1, blocksH.size)
+        assertEquals("青山素子です", blocksH[0].sourceText)
+        assertEquals(listOf("青山=あおやま"), blocksH[0].readings)
+        assertEquals(listOf(rubyH), blocksH[0].readingLines)
+
+        // Full-size kana column (pitch > 0.8 * host pitch) stays dialogue text, not ruby.
+        val hostV = makeLine(2, 400.0, 100.0, 444.0, 340.0, text = "条件ありや", vertical = true)
+        val speechV = makeLine(3, 450.0, 100.0, 472.0, 250.0, text = "やから", vertical = true)
+        val blocksV = AidokuGrouping.group(listOf(hostV, speechV), emptyList(), 1000.0, 1400.0)
+        assertTrue(blocksV.any { it.sourceText.contains("やから") })
+        assertTrue(blocksV.all { it.readings.isEmpty() && it.readingLines.isEmpty() })
+    }
+
+    @Test
+    fun rubyCropsAndRereadRubyUpdateDuplicateKanjiSlotsAndRejectInvalidReads(): Unit = runBlocking {
+        // Host: 4 kanji characters vertically from y=100 to y=300 (pitch = 50 per kanji).
+        // Two rails both glossing "人" in the same host block, plus an initially clipped rail on another block.
+        val hostDup = makeLine(0, 200.0, 100.0, 240.0, 300.0, text = "人を探人", vertical = true)
+        val r0 = makeLine(1, 245.0, 105.0, 260.0, 145.0, text = "ひと", vertical = true)
+        val r1 = makeLine(2, 245.0, 255.0, 260.0, 295.0, text = "ひ", vertical = true)
+
+        // Second block: clipped ruby over "園咲甘" initially boxing only middle character "咲".
+        val hostName = makeLine(3, 600.0, 100.0, 640.0, 300.0, text = "園咲甘莉", vertical = true)
+        val rClipped = makeLine(4, 645.0, 160.0, 660.0, 195.0, text = "さき", vertical = true)
+
+        val allLines = listOf(hostDup, r0, r1, hostName, rClipped)
+        val blocks = AidokuGrouping.group(allLines, emptyList(), 1000.0, 1400.0)
+        assertEquals(2, blocks.size)
+
+        // Verify crops respect sibling rails on hostDup and expand across kanji run on hostName.
+        val inputs = allLines.map {
+            AidokuParagraphGrouping.Input(it.polygon, it.bounds, it.vertical, it.confidence.toDouble(), it.text)
+        }
+        val crops = AidokuParagraphGrouping.rubyCrops(inputs)
+        assertEquals(3, crops.size)
+        val nameCrop = crops.single { it.rail == 4 }
+        // Host pitch is 50; 4 kanji contiguous -> crop covers [87.5, 312.5].
+        assertTrue(nameCrop.crop.minY <= 100.0 && nameCrop.crop.maxY >= 300.0)
+
+        val reread = AidokuGrouping.rereadRuby(blocks, allLines, minConfidence = 0.5) { poly ->
+            val midY = poly.map { it.y }.average()
+            val midX = poly.map { it.x }.average()
+            when {
+                midX > 500.0 -> {
+                    // Trims leading/trailing non-kana noise and computes hint across spanned kanji!
+                    AidokuPpocrRecognizer.CharacterRead(
+                        read = AidokuPpocrRecognizer.DecodedRead("・そのさき・", 0.92),
+                        characters = listOf(
+                            AidokuPpocrRecognizer.EmittedCharacter("・", 0.01, 0.04),
+                            AidokuPpocrRecognizer.EmittedCharacter("そ", 0.12, 0.20),
+                            AidokuPpocrRecognizer.EmittedCharacter("の", 0.25, 0.35),
+                            AidokuPpocrRecognizer.EmittedCharacter("さ", 0.45, 0.55),
+                            AidokuPpocrRecognizer.EmittedCharacter("き", 0.65, 0.78),
+                            AidokuPpocrRecognizer.EmittedCharacter("・", 0.90, 0.95),
+                        ),
+                    )
+                }
+                midY < 200.0 -> {
+                    // Reject read containing interior kanji -> keeps original "人=ひと".
+                    AidokuPpocrRecognizer.CharacterRead(
+                        read = AidokuPpocrRecognizer.DecodedRead("ひ人", 0.95),
+                        characters = listOf(
+                            AidokuPpocrRecognizer.EmittedCharacter("そ", 0.1, 0.3),
+                            AidokuPpocrRecognizer.EmittedCharacter("人", 0.4, 0.6),
+                            AidokuPpocrRecognizer.EmittedCharacter("と", 0.7, 0.9),
+                        ),
+                    )
+                }
+                else -> {
+                    // Slot 2 updates "人=ひ" -> "人=ひと" without clobbering slot 0.
+                    AidokuPpocrRecognizer.CharacterRead(
+                        read = AidokuPpocrRecognizer.DecodedRead("ひと", 0.95),
+                        characters = listOf(
+                            AidokuPpocrRecognizer.EmittedCharacter("ひ", 0.58, 0.68),
+                            AidokuPpocrRecognizer.EmittedCharacter("と", 0.72, 0.84),
+                        ),
+                    )
+                }
+            }
+        }
+        val dupAfter = reread.single { it.sourceText == "人を探人" }
+        assertEquals(listOf("人=ひと", "人=ひと"), dupAfter.readings)
+        val nameAfter = reread.single { it.sourceText == "園咲甘莉" }
+        assertTrue(nameAfter.readings.single().endsWith("=そのさき"))
+        assertTrue(nameAfter.readings.single().startsWith("園"))
+    }
+
+    @Test
+    fun decodeTop4WithSpansPreservesSpansAcrossNGramSubstitution() {
+        val dict = listOf("あ", "り", "が", "と", "う", "か")
+        // 8 timesteps, bucketWidth = 64, resizedWidth = 64.
+        // Greedy tokens: あ(step0), り(step1), か(step2..3), と(step5), う(step7).
+        val t = 8
+        val topIds = IntArray(t * NcnnBackend.PPOCR_TOP_K)
+        val topProbs = FloatArray(t * NcnnBackend.PPOCR_TOP_K)
+        fun setStep(step: Int, id0: Int, p0: Float, id1: Int = 0, p1: Float = 0f) {
+            val base = step * NcnnBackend.PPOCR_TOP_K
+            topIds[base] = id0
+            topProbs[base] = p0
+            topIds[base + 1] = id1
+            topProbs[base + 1] = p1
+        }
+        setStep(0, 1, 0.95f) // あ
+        setStep(1, 2, 0.95f) // り
+        setStep(2, 6, 0.46f, 3, 0.44f) // か / が (uncertain!)
+        setStep(3, 6, 0.45f, 3, 0.40f) // repeated か in same CTC run
+        setStep(5, 4, 0.95f) // と
+        setStep(7, 5, 0.95f) // う
+
+        // Build minimal MNG3 favoring が over か.
+        val lm = run {
+            fun fp16(v: Double): Short {
+                val fb = v.toFloat().toRawBits()
+                val sign = (fb ushr 16) and 0x8000
+                val exp = ((fb ushr 23) and 0xFF) - 127 + 15
+                val mant = fb and 0x007FFFFF
+                return (sign or (exp shl 10) or ((mant + 0x1000) ushr 13)).toShort()
+            }
+            val vocab = intArrayOf(0x02, 0x03, 'あ'.code, 'り'.code, 'が'.code, 'と'.code, 'う'.code, 'か'.code)
+            fun k1(t0: Long) = (1L shl 60) or t0
+            fun k2(h1: Long, t0: Long) = (2L shl 60) or h1 or (t0 shl 12)
+            fun k3(h0: Long, h1: Long, t0: Long) = (3L shl 60) or h0 or (h1 shl 12) or (t0 shl 24)
+            val grams = listOf(
+                k1(3L) to kotlin.math.ln(0.20),
+                k1(4L) to kotlin.math.ln(0.15),
+                k1(5L) to kotlin.math.ln(0.20),
+                k1(6L) to kotlin.math.ln(0.15),
+                k1(7L) to kotlin.math.ln(0.15),
+                k1(8L) to kotlin.math.ln(0.01),
+                k2(3L, 4L) to kotlin.math.ln(0.85),
+                k2(4L, 5L) to kotlin.math.ln(0.92),
+                k2(5L, 6L) to kotlin.math.ln(0.92),
+                k2(6L, 7L) to kotlin.math.ln(0.92),
+                k3(3L, 4L, 5L) to kotlin.math.ln(0.96),
+                k3(4L, 5L, 6L) to kotlin.math.ln(0.96),
+                k3(5L, 6L, 7L) to kotlin.math.ln(0.96),
+                k3(6L, 7L, 2L) to kotlin.math.ln(0.90),
+            ).sortedWith { a, b -> java.lang.Long.compareUnsigned(a.first, b.first) }
+            val contexts = listOf(
+                (0L shl 60) to kotlin.math.ln(0.15),
+                ((1L shl 60) or 3L) to kotlin.math.ln(0.10),
+                ((1L shl 60) or 4L) to kotlin.math.ln(0.05),
+                ((2L shl 60) or 3L or (4L shl 12)) to kotlin.math.ln(0.02),
+            ).sortedWith { a, b -> java.lang.Long.compareUnsigned(a.first, b.first) }
+            val buf = java.nio.ByteBuffer.allocate(28 + 4 * vocab.size + 10 * grams.size + 10 * contexts.size)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.put("MNG3DATA".toByteArray(Charsets.UTF_8))
+            buf.putInt(1); buf.putInt(3); buf.putInt(vocab.size); buf.putInt(grams.size); buf.putInt(contexts.size)
+            for (cp in vocab) buf.putInt(cp)
+            for ((k, _) in grams) buf.putLong(k)
+            for ((_, lp) in grams) buf.putShort(fp16(lp))
+            for ((k, _) in contexts) buf.putLong(k)
+            for ((_, lp) in contexts) buf.putShort(fp16(lp))
+            MangaNGram.fromBytes(buf.array())
+        }
+
+        val withLm = AidokuPpocrRecognizer.decodeTop4WithSpans(topIds, topProbs, t, 64, 64, dict, lm)
+        assertEquals("ありがとう", withLm.read.text)
+        assertEquals(5, withLm.characters.size)
+        assertEquals("が", withLm.characters[2].text)
+        // Run covering steps 2..3 out of 8 => [0.25, 0.50].
+        assertEquals(0.25, withLm.characters[2].spanStart, 1e-6)
+        assertEquals(0.50, withLm.characters[2].spanEnd, 1e-6)
+    }
+
+    @Test
+    fun rereadRubySkipsNonRotatedCropsAndTryLoadOptionalNGramFallsBackOnMalformedFile(): Unit = runBlocking {
+        // Multi-kanji vertical host with a genuine vertical ruby rail (width=15, height=40 -> crop height >= 1.5 * width)
+        // exercises the rotatedCounterClockwise = false rejection guard in AidokuGrouping.rereadRuby.
+        val host = makeLine(0, 200.0, 100.0, 240.0, 300.0, text = "人を探人", vertical = true)
+        val ruby = makeLine(1, 245.0, 105.0, 260.0, 145.0, text = "ひと", vertical = true)
+        val allLines = listOf(host, ruby)
+        val blocks = AidokuGrouping.group(allLines, emptyList(), 500.0, 400.0)
+        assertEquals(1, blocks.size)
+        val initialReadings = blocks[0].readings
+        assertTrue(initialReadings.isNotEmpty())
+
+        val reread = AidokuGrouping.rereadRuby(blocks, allLines, minConfidence = 0.5) {
+            AidokuPpocrRecognizer.CharacterRead(
+                read = AidokuPpocrRecognizer.DecodedRead("ばけ", 0.99),
+                characters = listOf(
+                    AidokuPpocrRecognizer.EmittedCharacter("ば", 0.1, 0.4),
+                    AidokuPpocrRecognizer.EmittedCharacter("け", 0.6, 0.9),
+                ),
+                rotatedCounterClockwise = false,
+            )
+        }
+        assertEquals(initialReadings, reread.single().readings)
+
+        // Malformed optional LM file falls back cleanly to null instead of crashing Ocr.init.
+        val tmpLm = kotlin.io.path.createTempFile("bad-ngram", ".bin").toFile()
+        try {
+            tmpLm.writeBytes("NOT_MNG3DATA".toByteArray())
+            assertEquals(null, tryLoadOptionalNGram(tmpLm))
+        } finally {
+            tmpLm.delete()
+        }
     }
 }

@@ -141,11 +141,17 @@ class LlmTranslator(
     }
 
     suspend fun translateDetailed(queries: List<String>): TranslateResult =
-        translateDetailedWithOptions(queries, TranslationPromptOptions.EMPTY)
+        translateDetailedWithReadings(queries, TranslationPromptOptions.EMPTY, emptyList())
 
     suspend fun translateDetailedWithOptions(
         queries: List<String>,
         options: TranslationPromptOptions,
+    ): TranslateResult = translateDetailedWithReadings(queries, options, emptyList())
+
+    internal suspend fun translateDetailedWithReadings(
+        queries: List<String>,
+        options: TranslationPromptOptions = TranslationPromptOptions.EMPTY,
+        readingsByRegion: List<List<String>> = emptyList(),
     ): TranslateResult {
         if (!options.isEmpty() &&
             postProcess != null
@@ -156,9 +162,15 @@ class LlmTranslator(
         return try {
             val lease = checkNotNull(requestLifetime.begin()) { "Translation client is closed" }
             lease.use {
-                val messages = buildMessages(queries, options)
+                val messages = buildMessages(queries, options, readingsByRegion)
                 val (raw, usage) = withTranslationRequestFailure { request(messages) }
-                val translations = parseClassifiedTranslations(raw, queries.size, postProcess, queries)
+                val translations = parseClassifiedTranslations(
+                    raw = raw,
+                    count = queries.size,
+                    postProcess = postProcess,
+                    sources = queries,
+                    targetLangName = cfg.toLangName,
+                )
                 TranslateResult(translations, usage, null, if (options.isEmpty()) raw.take(220) else null)
             }
         } catch (cancelled: CancellationException) {
@@ -189,7 +201,8 @@ class LlmTranslator(
     private fun buildMessages(
         queries: List<String>,
         options: TranslationPromptOptions,
-    ): List<TranslationPrompt.Message> = TranslationPrompt.messages(queries, cfg, options)
+        readingsByRegion: List<List<String>> = emptyList(),
+    ): List<TranslationPrompt.Message> = TranslationPrompt.messages(queries, cfg, options, readingsByRegion)
 
     /**
      * Pure-Kotlin OpenAI-compatible request serializer (String / Boolean / Number / nested Map),
