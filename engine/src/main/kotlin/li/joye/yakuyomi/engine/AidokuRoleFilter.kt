@@ -113,7 +113,8 @@ internal object AidokuRoleFilter {
             }
         }
         if (cps.size > FRAGMENT_CHARACTERS) return false
-        val meanConf = block.lines.sumOf { it.confidence.toDouble() }.toFloat() / block.lines.size.toFloat()
+        val allLines = block.erasableLines
+        val meanConf = allLines.sumOf { it.confidence.toDouble() }.toFloat() / allLines.size.toFloat()
         return meanConf < FRAGMENT_CONFIDENCE || isTextFragment(block, cps, meanConf, layout)
     }
 
@@ -164,7 +165,7 @@ internal object AidokuRoleFilter {
         val nonWs = cps.filter { !Character.isWhitespace(it) }
         val hasQuote = text.any { it == '「' || it == '」' || it == '『' || it == '』' }
         if ((!hasQuote && block.role == AidokuRole.SFX && letters < SFX_SPEECH_LETTERS) ||
-            (alphaLetters.isEmpty() && nonWs.isNotEmpty())
+            (!hasQuote && alphaLetters.isEmpty() && nonWs.isNotEmpty())
         ) {
             return true
         }
@@ -196,7 +197,7 @@ internal object AidokuRoleFilter {
                 .maxOrNull() ?: 0.0
             return textCov >= LETTERING_TEXT &&
                 evidence(AidokuLayoutKind.SFX, block.bounds, layout) < LETTERING_SFX &&
-                block.lines.all { tilt(it.polygon) < LETTERING_TILT }
+                block.erasableLines.all { tilt(it.polygon) < LETTERING_TILT }
         }
 
         return blocks.map { block ->
@@ -220,14 +221,15 @@ internal object AidokuRoleFilter {
             block.translation != null && (block.role == AidokuRole.DIALOGUE || block.role == AidokuRole.NARRATION)
 
         fun blockThickness(block: AidokuBlock): Double =
-            AidokuResources.median(block.lines.map { min(it.bounds.width, it.bounds.height) })
+            AidokuResources.median(block.erasableLines.map { min(it.bounds.width, it.bounds.height) })
 
         val pageMedian = AidokuResources.median(blocks.filter(::speaks).map(::blockThickness))
         return blocks.map { block ->
             if (!speaks(block) || block.lines.isEmpty()) return@map block
+            val allLines = block.erasableLines
             val cps = codePoints(block.sourceText)
             val characters = cps.count { !Character.isWhitespace(it) }
-            val confidence = block.lines.sumOf { it.confidence.toDouble() } / block.lines.size.toDouble()
+            val confidence = allLines.sumOf { it.confidence.toDouble() } / allLines.size.toDouble()
             val x = doubleArrayOf(
                 evidence(AidokuLayoutKind.SFX, block.bounds, layout),
                 evidence(AidokuLayoutKind.TEXT, block.bounds, layout),
@@ -237,7 +239,7 @@ internal object AidokuRoleFilter {
                 ln(1.0 + characters.toDouble()),
                 confidence,
                 if (block.role == AidokuRole.NARRATION) 1.0 else 0.0,
-                ln(1.0 + block.lines.size.toDouble()),
+                ln(1.0 + allLines.size.toDouble()),
             )
             var z = ART_BIAS
             for (i in x.indices) z += x[i] * ART_WEIGHTS[i]

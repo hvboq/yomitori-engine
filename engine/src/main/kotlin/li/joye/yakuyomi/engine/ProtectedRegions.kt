@@ -1,5 +1,6 @@
 package li.joye.yakuyomi.engine
 
+import android.graphics.Bitmap
 import android.graphics.Path
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -83,6 +84,33 @@ internal fun clearProtectedMask(mask: IntArray, width: Int, bounds: List<PixelBo
     bounds.forEach { box ->
         for (y in box.top until box.bottom) {
             mask.fill(0xFF000000.toInt(), y * width + box.left, y * width + box.right)
+        }
+    }
+}
+
+internal class ProtectedPixelOverlap : IllegalStateException(
+    "Translation overlaps a region whose original pixels must be preserved",
+)
+
+/** A neighboring translation may expand across a protected caption; never commit such a page. */
+internal fun checkProtectedPixels(source: Bitmap, rendered: Bitmap, bounds: List<PixelBounds>) {
+    val maxWidth = bounds.maxOfOrNull { it.width } ?: return
+    val maxChunkRows = minOf(64, bounds.maxOf { (it.bottom - it.top).coerceAtLeast(1) })
+    val before = IntArray(maxWidth * maxChunkRows)
+    val after = IntArray(maxWidth * maxChunkRows)
+    for (box in bounds) {
+        val boxW = box.width
+        if (boxW <= 0 || box.top >= box.bottom) continue
+        var y = box.top
+        while (y < box.bottom) {
+            val rows = minOf(maxChunkRows, box.bottom - y)
+            source.getPixels(before, 0, boxW, box.left, y, boxW, rows)
+            rendered.getPixels(after, 0, boxW, box.left, y, boxW, rows)
+            val count = boxW * rows
+            for (i in 0 until count) {
+                if (before[i] != after[i]) throw ProtectedPixelOverlap()
+            }
+            y += rows
         }
     }
 }

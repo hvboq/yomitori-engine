@@ -29,6 +29,12 @@ internal object AidokuLineAssembly {
     private const val GATE_NESTING = 1.0
     private const val GATE_ASPECT = 4.0
 
+    // Staircase paragraph break guard (Aidoku commit f8cd14a9).
+    private const val BREAK_REACH = 1.2
+    private const val BREAK_LEVEL = 1.5
+    private const val BREAK_NEAR = 0.8
+    private const val BREAK_LENGTH = 2.0
+
     internal class Model(
         val features: List<String>,
         val threshold: Double,
@@ -62,7 +68,12 @@ internal object AidokuLineAssembly {
         val owner: Int?,
         val flags: BooleanArray,
         val scores: DoubleArray,
+        val members: IntArray,
     )
+
+    private class JoinScore(val probability: Double, val vertical: Boolean)
+
+    private class SideNeighbor(val distance: Double, val box: AidokuRect)
 
     private class CandidatePair(
         val gap: Double,
@@ -114,6 +125,7 @@ internal object AidokuLineAssembly {
             .map { it.bounds }
             .filter { !it.isEmpty }
 
+        val fragments = Array(lines.size) { lines[it].bounds }
         val items = Array(lines.size) { idx ->
             val line = lines[idx]
             Item(
@@ -121,15 +133,17 @@ internal object AidokuLineAssembly {
                 owner = owner(line.bounds, balloons),
                 flags = booleanArrayOf(line.vertical),
                 scores = doubleArrayOf(line.detectionScore.toDouble()),
+                members = intArrayOf(idx),
             )
         }
         val alive = BooleanArray(items.size) { true }
         val pairs = ArrayList<CandidatePair>()
 
         fun admissible(i: Int, j: Int): CandidatePair? {
-            val p = probability(model, items[i], items[j], balloons, texts) ?: return null
-            if (p < model.threshold) return null
-            return CandidatePair(gap = 1.0 - p, i = i, j = j)
+            val score = probability(model, items[i], items[j], balloons, texts) ?: return null
+            if (score.probability < model.threshold) return null
+            if (paragraphBreak(items[i], items[j], score.vertical, fragments)) return null
+            return CandidatePair(gap = 1.0 - score.probability, i = i, j = j)
         }
 
         for (i in items.indices) {
@@ -158,6 +172,7 @@ internal object AidokuLineAssembly {
                 owner = owner(box, balloons),
                 flags = a.flags + b.flags,
                 scores = a.scores + b.scores,
+                members = a.members + b.members,
             )
             alive[best.j] = false
             pairs.removeAll { it.i == best.i || it.j == best.i || it.i == best.j || it.j == best.j }
@@ -181,14 +196,81 @@ internal object AidokuLineAssembly {
         b: Item,
         balloons: List<AidokuRect>,
         texts: List<AidokuRect>,
-    ): Double? {
+    ): JoinScore? {
         val f = features(a, b, balloons, texts) ?: return null
         var z = 0.0
         for (k in f.indices) {
             z += (f[k] - model.mean[k]) / model.scale[k] * model.weights[k]
         }
         z += model.bias
-        return 1.0 / (1.0 + exp(-z))
+        return JoinScore(1.0 / (1.0 + exp(-z)), f[0] == 1.0)
+    }
+
+    private fun paragraphBreak(
+        x: Item,
+        y: Item,
+        vertical: Boolean,
+        fragments: Array<AidokuRect>,
+    ): Boolean {
+        fun start(r: AidokuRect) = if (vertical) r.minY else r.minX
+        fun end(r: AidokuRect) = if (vertical) r.maxY else r.maxX
+        fun low(r: AidokuRect) = if (vertical) r.minX else r.minY
+        fun high(r: AidokuRect) = if (vertical) r.maxX else r.maxY
+
+        val a = x.line.bounds
+        val b = y.line.bounds
+        val u: AidokuRect
+        val l: AidokuRect
+        if (start(a) <= start(b)) {
+            u = a
+            l = b
+        } else {
+            u = b
+            l = a
+        }
+        val t = min(high(u) - low(u), high(l) - low(l))
+        if (t <= 0.0) return false
+        val lo = min(low(u), low(l))
+        val hi = max(high(u), high(l))
+        val members = HashSet<Int>((x.members.size + y.members.size) * 2).apply {
+            for (m in x.members) add(m)
+            for (m in y.members) add(m)
+        }
+        val side0 = ArrayList<SideNeighbor>()
+        val side1 = ArrayList<SideNeighbor>()
+        for (index in fragments.indices) {
+            if (index in members) continue
+            val box = fragments[index]
+            if (high(box) > lo && low(box) < hi) continue
+            val before = high(box) <= lo
+            val distance = (if (before) lo - high(box) else low(box) - hi) / t
+            if (distance <= BREAK_REACH) {
+                (if (before) side0 else side1).add(SideNeighbor(distance, box))
+            }
+        }
+        fun occupied(side: List<SideNeighbor>, from: Double, to: Double): Boolean =
+            side.any { min(end(it.box), to) - max(start(it.box), from) > 0.0 }
+
+        val sides = arrayOf(side0, side1)
+        for (s in 0..1) {
+            val near = sides[s]
+            val far = sides[1 - s]
+            var closest = Double.POSITIVE_INFINITY
+            for (n in near) {
+                val thickness = high(n.box) - low(n.box)
+                if (abs(start(n.box) - start(l)) <= BREAK_LEVEL * t &&
+                    thickness > 0.0 &&
+                    max(thickness, t) <= MAXIMUM_RATIO * min(thickness, t) &&
+                    n.distance < closest
+                ) {
+                    closest = n.distance
+                }
+            }
+            if (!closest.isFinite()) continue
+            if (occupied(near, start(u), end(u)) || occupied(far, start(l), end(l))) continue
+            return closest <= BREAK_NEAR && min(end(u) - start(u), end(l) - start(l)) / t >= BREAK_LENGTH
+        }
+        return false
     }
 
     private fun bestAxis(

@@ -21,12 +21,29 @@ data class TranslationContext(val semanticFingerprint: String) {
         internal fun fromOptions(
             config: TranslatorConfig,
             options: TranslationPromptOptions,
-        ): TranslationContext = fingerprint(
-            // Bump when request/response ownership or postprocessing semantics change independently
-            // of the prompt. Prompt edits themselves automatically change the digest below.
-            listOf("page-translation-exact-ids-v1") +
-                TranslationPrompt.messages(emptyList(), config, options).flatMap { listOf(it.role, it.content) },
-        )
+        ): TranslationContext = if (!config.aidokuProtocol) {
+            fingerprint(
+                // Bump when request/response ownership or postprocessing semantics change independently
+                // of the prompt. Prompt edits themselves automatically change the digest below.
+                listOf("page-translation-exact-ids-v1") +
+                    TranslationPrompt.messages(emptyList(), config, options).flatMap { listOf(it.role, it.content) },
+            )
+        } else {
+            fingerprint(
+                listOf(
+                    "aidoku-page-translation-v1",
+                    AidokuTranslationProtocol.LETTERING_POLICY,
+                    config.fromLangName,
+                    config.toLangName,
+                    config.sendPageImage.toString(),
+                    config.apiProtocol,
+                    config.thinking.toString(),
+                    config.temperature.toString(),
+                    options.isEmpty().toString(),
+                    options.wireJson(),
+                ),
+            )
+        }
 
         /**
          * Ordinary recovery/precision tuning preserves targets; explicit horizontal policies differ.
@@ -67,6 +84,7 @@ data class TranslationContext(val semanticFingerprint: String) {
             intentionalFilter: TranslationContext?,
             filterText: String?,
             furiganaBboxPad: Int = DEFAULT_FURIGANA_BBOX_PAD,
+            readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
         ): TranslationContext? {
             if (translator == null || intentionalFilter == null) return null
             val activeFilter = filterText?.takeIf { it.isNotEmpty() }
@@ -87,10 +105,13 @@ data class TranslationContext(val semanticFingerprint: String) {
                 if (activeFilter == null) "absent" else "present",
                 activeFilter.orEmpty(),
             )
-            val fields = if (furiganaBboxPad == DEFAULT_FURIGANA_BBOX_PAD) {
+            var fields = if (furiganaBboxPad == DEFAULT_FURIGANA_BBOX_PAD) {
                 baseFields
             } else {
                 baseFields + "furigana-bbox-pad=$furiganaBboxPad"
+            }
+            if (readingDirection != AidokuReadingDirection.RIGHT_TO_LEFT) {
+                fields = fields + "reading-direction=${readingDirection.name}"
             }
             return fingerprint(fields)
         }

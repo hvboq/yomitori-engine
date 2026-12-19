@@ -220,7 +220,7 @@ internal object AidokuGrouping {
 
         val em = HashMap<Int, Double>(candidates.size * 2)
         for (idx in candidates) {
-            em[idx] = AidokuResources.median(blocks[idx].lines.map { it.bounds.width })
+            em[idx] = AidokuResources.median(blocks[idx].erasableLines.map { it.bounds.width })
         }
 
         val parent = IntArray(blocks.size) { it }
@@ -250,8 +250,8 @@ internal object AidokuGrouping {
                 if (across >= COLUMN_STACK * min(a.width, b.width) &&
                     max(a.minY, b.minY) - min(a.maxY, b.maxY) <= COLUMN_STACK_GAP * e
                 ) {
-                    val wa = blocks[i].lines.maxOfOrNull { it.bounds.width } ?: 0.0
-                    val wb = blocks[j].lines.maxOfOrNull { it.bounds.width } ?: 0.0
+                    val wa = blocks[i].erasableLines.maxOfOrNull { it.bounds.width } ?: 0.0
+                    val wb = blocks[j].erasableLines.maxOfOrNull { it.bounds.width } ?: 0.0
                     if (max(wa, wb) / max(1.0, min(wa, wb)) <= COLUMN_WIDTH) {
                         parent[root(j)] = root(i)
                         merged = true
@@ -269,7 +269,7 @@ internal object AidokuGrouping {
 
                 val pitches = ArrayList<Double>()
                 for (blk in arrayOf(blocks[i], blocks[j])) {
-                    val xs = blk.lines.map { it.bounds.minX }.sorted()
+                    val xs = blk.erasableLines.map { it.bounds.minX }.sorted()
                     for (k in 1 until xs.size) pitches.add(xs[k] - xs[k - 1])
                 }
                 val pitch = if (pitches.isEmpty()) 0.0 else AidokuResources.median(pitches)
@@ -1070,7 +1070,7 @@ internal object AidokuParagraphGrouping {
             val sameBox = a.textBox != null && a.textBox == b.textBox &&
                 a.balloon != null && a.balloon == b.balloon &&
                 !a.junk && !b.junk
-            if (wr > 3.0 && max(a.relative, b.relative) > 2.0 && !sameBox) continue
+            if (wr > 2.0 && max(a.relative, b.relative) > 2.0 && !sameBox) continue
 
             val rankI = if (c.kind == Kind.NEXT) gap - outGap[c.i] else 0.0
             val rankJ = if (c.kind == Kind.NEXT) gap - inGap[c.j] else 0.0
@@ -1546,10 +1546,9 @@ internal object AidokuParagraphGrouping {
 
     internal fun isRubyKana(cp: Int): Boolean =
         cp in 0x3041..0x3096 ||
-            cp in 0x309D..0x309F ||
+            cp in 0x3099..0x309F ||
             cp in 0x30A1..0x30FA ||
             cp in 0x30FC..0x30FF ||
-            cp in 0x31F0..0x31FF ||
             cp in 0xFF66..0xFF9D
 
     internal inline fun allCodePointsMatch(text: String, predicate: (Int) -> Boolean): Boolean {

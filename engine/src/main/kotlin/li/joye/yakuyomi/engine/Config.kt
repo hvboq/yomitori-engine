@@ -18,6 +18,7 @@ data class EngineConfig(
     val translator: TranslatorConfig = TranslatorConfig(),
     val inpainter: InpainterConfig = InpainterConfig(),
     val render: RenderConfig = RenderConfig(),
+    val readingDirection: AidokuReadingDirection = AidokuReadingDirection.RIGHT_TO_LEFT,
 )
 
 /** Horizontal tensor context; LEGACY_16 remains available for rollback and fixed comparisons. */
@@ -94,6 +95,15 @@ private const val DEFAULT_SAMPLE_TARGET =
  *  - [sampleSource]/[sampleTarget] = few-shot 範例（同時示範格式與語言對）。
  * 換語言對：設 toLangName + fromLangName + 對應的 few-shot（三者要一致，否則 few-shot 會把輸出帶偏）。
  */
+data class FallbackTranslatorConfig(
+    val provider: String,
+    val model: String,
+    val apiBase: String = "",
+    val temperature: Double = 0.3,
+    val thinking: Boolean = false,
+    val retryCount: Int = 0,
+)
+
 data class TranslatorConfig(
     val provider: String = "deepseek",                                  // 〔設定〕config.translator
     val targetLang: String = "CHT",                                     // 〔設定〕config.target_lang
@@ -126,6 +136,11 @@ data class TranslatorConfig(
     val batchSize: Int = 8,              // m-i-t --batch-size：concurrent 模式＝同時並發頁數上限；merged 模式＝每 prompt 併幾頁
     val batchConcurrent: Boolean = true, // m-i-t --batch-concurrent：true＝逐頁分開請求、批內並發（防 truncation/幻覺）；false＝併大 prompt
     val filterText: String? = null,   // 〔設定〕config.filter_text：regex 命中譯文則濾掉該區（例 ".*badtext.*"）
+    val retryCount: Int = 0,
+    val fallback: FallbackTranslatorConfig? = null,
+    val aidokuProtocol: Boolean = false,
+    val sendPageImage: Boolean = false,
+    val apiProtocol: String = "chat_completions",
 )
 
 data class InpainterConfig(

@@ -83,6 +83,8 @@ class Ocr(
     private val handleLock = ReentrantReadWriteLock()
     // 並發模式：每行單緒（Net num_threads=1）、靠 N 行並發填核；序列模式：單行用滿 NUM_THREADS。
     private val threads = if (cfg.concurrent) 1 else NUM_THREADS
+    // Instance-level semaphore so overlapping S1||S3 fragment reads and merged-line reads share one cap.
+    private val ppocrSemaphore = Semaphore(cfg.concurrency.coerceAtLeast(1))
 
     init {
         require(modelPath.endsWith(".param")) {
@@ -387,10 +389,9 @@ class Ocr(
         }
 
         if (cfg.concurrent && order.size > 1) {
-            val sem = Semaphore(cfg.concurrency.coerceAtLeast(1))
             order.map { idx ->
                 async(Dispatchers.Default) {
-                    sem.withPermit { runOne(idx) }
+                    ppocrSemaphore.withPermit { runOne(idx) }
                 }
             }.awaitAll()
         } else {
@@ -405,12 +406,10 @@ class Ocr(
         for (i in lines.indices) {
             val read = reads[i] ?: continue
             if (read.text.isNotEmpty() && read.text.length >= minLen && read.confidence >= minConf) {
-                val plan = plans[i]
                 accepted.add(
                     lines[i].copy(
                         text = read.text,
                         confidence = read.confidence.toFloat(),
-                        vertical = plan?.rotatedCounterClockwise ?: lines[i].vertical,
                     ),
                 )
             }
@@ -468,7 +467,10 @@ class Ocr(
                     trace?.startAttempt(0, true)
                     val plan = AidokuPpocrRecognizer.plan(line.quad)
                     if (plan != null) {
-                        line.direction = if (plan.rotatedCounterClockwise) "v" else "h"
+                        if (line.direction.isEmpty()) {
+                            val b = AidokuRect.fromPoints(line.quad)
+                            line.direction = if (b.height >= b.width) "v" else "h"
+                        }
                         if (cfg.ignoreBubble in 1..50 && shouldIgnoreBubbleOnQuad(page, line.quad, cfg.ignoreBubble)) {
                             kept = true
                         } else {

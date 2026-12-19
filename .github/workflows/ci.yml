@@ -14,15 +14,86 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  pick-runner:
+    name: Select Runner
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Pick main-pc isolated runner on main push/dispatch (fallback to ubuntu-latest)
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ] || { [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" != "refs/heads/main" ]; }; then
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          online="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/orgs/vaporlocomotive-dev/actions/runners" \
+            | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) | (index("main-pc") != null and index("isolated") != null)))] | length' 2>/dev/null || echo 0)"
+          echo "main-pc isolated online runners: ${online:-0}"
+          if [ "${online:-0}" -gt 0 ]; then
+            echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          fi
+
   build-and-test:
     name: Build and unit-test engine modules
-    runs-on: ubuntu-latest
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           fetch-depth: 0
+
+      - name: Ensure minimal runner prerequisites
+        run: |
+          set -euo pipefail
+          missing=()
+          for tool in unzip curl python3 tar; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing+=("$tool")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing tools: ${missing[*]}"
+            if command -v apt-get >/dev/null 2>&1; then
+              if [ "$(id -u)" -eq 0 ]; then
+                apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip curl ca-certificates python3
+              elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+                sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip curl ca-certificates python3
+              else
+                echo "Cannot install missing tools without root/passwordless sudo: ${missing[*]}" >&2
+                exit 1
+              fi
+            else
+              echo "apt-get unavailable; cannot install missing tools: ${missing[*]}" >&2
+              exit 1
+            fi
+          fi
+
+          if [ -z "${ANDROID_HOME:-}" ] || ! mkdir -p "$ANDROID_HOME" 2>/dev/null || [ ! -w "$ANDROID_HOME" ]; then
+            SDK_DIR="${RUNNER_TEMP}/android-sdk"
+            mkdir -p "$SDK_DIR"
+            echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
+            echo "Using writable ANDROID_HOME=${SDK_DIR}"
+          elif [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          fi
+          echo "Runner: ${RUNNER_NAME:-unknown}"
 
       - name: Validate models.json
         run: |

@@ -3,7 +3,13 @@ package li.joye.yakuyomi.engine
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlin.math.ceil
+import kotlin.math.max
 import li.joye.yakuyomi.engine.promptoptions.UNSUPPORTED
 import li.joye.yakuyomi.engine.promptoptions.fromTranslator
 import okhttp3.MediaType.Companion.toMediaType
@@ -86,6 +92,13 @@ class LlmTranslator(
         ownedDispatcher.idleCallback = transportIdleCallback
     }
 
+    @Volatile
+    private var fallbackApiKey: String? = null
+
+    internal fun setFallbackApiKey(key: String?) {
+        fallbackApiKey = key
+    }
+
     /** Reject new calls, let existing page requests finish, then release this client's resources. */
     override fun close() = requestLifetime.close()
 
@@ -162,16 +175,59 @@ class LlmTranslator(
         return try {
             val lease = checkNotNull(requestLifetime.begin()) { "Translation client is closed" }
             lease.use {
-                val messages = buildMessages(queries, options, readingsByRegion)
-                val (raw, usage) = withTranslationRequestFailure { request(messages) }
-                val translations = parseClassifiedTranslations(
-                    raw = raw,
-                    count = queries.size,
-                    postProcess = postProcess,
-                    sources = queries,
-                    targetLangName = cfg.toLangName,
-                )
-                TranslateResult(translations, usage, null, if (options.isEmpty()) raw.take(220) else null)
+                val chunks = planTranslationChunks(queries)
+                if (chunks.size == 1) {
+                    val messages = buildMessages(queries, options, readingsByRegion)
+                    val (raw, usage) = executeWithRetryAndFallback { endpoint, model, key, params, seed ->
+                        requestOnce(endpoint, messages, model, if (seed > 0) params + ("seed" to seed) else params, key)
+                    }
+                    val translations = parseClassifiedTranslations(
+                        raw = raw,
+                        count = queries.size,
+                        postProcess = postProcess,
+                        sources = queries,
+                        targetLangName = cfg.toLangName,
+                    )
+                    TranslateResult(translations, usage, null, if (options.isEmpty()) raw.take(220) else null)
+                } else {
+                    val results = coroutineScope {
+                        chunks.map { range ->
+                            async {
+                                val subQ = queries.subList(range.first, range.last + 1)
+                                val subR = if (readingsByRegion.size == queries.size) {
+                                    readingsByRegion.subList(range.first, range.last + 1)
+                                } else {
+                                    emptyList()
+                                }
+                                val messages = buildMessages(subQ, options, subR)
+                                val (raw, usage) = executeWithRetryAndFallback { endpoint, model, key, params, seed ->
+                                    requestOnce(endpoint, messages, model, if (seed > 0) params + ("seed" to seed) else params, key)
+                                }
+                                val translations = parseClassifiedTranslations(
+                                    raw = raw,
+                                    count = subQ.size,
+                                    postProcess = postProcess,
+                                    sources = subQ,
+                                    targetLangName = cfg.toLangName,
+                                )
+                                translations to usage
+                            }
+                        }.awaitAll()
+                    }
+                    val merged = ArrayList<String>(queries.size)
+                    var pTok = 0
+                    var cTok = 0
+                    var anyUsage = false
+                    for ((tr, u) in results) {
+                        merged.addAll(tr)
+                        if (u != null) {
+                            anyUsage = true
+                            pTok += u.promptTokens
+                            cTok += u.completionTokens
+                        }
+                    }
+                    TranslateResult(merged, if (anyUsage) Usage(pTok, cTok) else null, null, null)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -180,6 +236,100 @@ class LlmTranslator(
             val error = safeHttpError(translationFailureCause(t))
             runCatching { Log.e(TAG, "Translation failed; source retained: $error") }
             TranslateResult(queries, null, error, null, translationFailure(t))
+        }
+    }
+
+    /** Aidoku V2 structured JSON page translation with chunking, seed retries, and optional fallback model. */
+    internal suspend fun translateAidokuPage(
+        segments: List<AidokuSegmentInput>,
+        sourceLanguage: String = cfg.fromLangName,
+        targetLanguage: String = cfg.toLangName,
+        imageBase64Jpeg: String? = null,
+        glossaryText: String? = null,
+        filtersSFX: Boolean = true,
+        filtersBackground: Boolean = true,
+        collectsTerms: Boolean = false,
+        customInstructions: String = AidokuTranslationProtocol.DEFAULT_INSTRUCTIONS,
+    ): AidokuPageTranslateResult {
+        if (segments.isEmpty()) return AidokuPageTranslateResult(emptyList())
+        return try {
+            val lease = checkNotNull(requestLifetime.begin()) { "Translation client is closed" }
+            lease.use {
+                val chunks = planTranslationChunks(segments.map { it.text })
+                val results = coroutineScope {
+                    chunks.map { range ->
+                        async {
+                            val sub = segments.subList(range.first, range.last + 1)
+                            val expectedIds = sub.map { it.id }
+                            executeWithRetryAndFallback { endpoint, model, key, params, seed ->
+                                val temp = (params["temperature"] as? Number)?.toDouble()
+                                val thinking = params.keys.any { it in THINKING_KEYS }
+                                val providerId = endpoint.host.lowercase().let { if (it == "api.openai.com") "openai" else cfg.provider }
+                                val json = AidokuTranslationProtocol.buildRequestJson(
+                                    model = model,
+                                    provider = providerId,
+                                    apiProtocol = cfg.apiProtocol,
+                                    sourceLanguage = sourceLanguage,
+                                    targetLanguage = targetLanguage,
+                                    segments = sub,
+                                    temperature = temp,
+                                    thinking = thinking,
+                                    samplingSeed = seed,
+                                    imageBase64Jpeg = imageBase64Jpeg,
+                                    filtersSFX = filtersSFX,
+                                    filtersBackground = filtersBackground,
+                                    collectsTerms = collectsTerms,
+                                    glossaryText = glossaryText,
+                                    customInstructions = customInstructions,
+                                )
+                                val req = Request.Builder()
+                                    .url(endpoint)
+                                    .apply { if (key.isNotBlank()) header("Authorization", "Bearer $key") }
+                                    .post(TranslationPostBody(json.encodeUtf8()))
+                                    .build()
+                                val raw = client.executeBounded(req)
+                                val parsed = AidokuTranslationProtocol.parseResponse(
+                                    responseBody = raw,
+                                    apiProtocol = cfg.apiProtocol,
+                                    expectedSegmentIds = expectedIds,
+                                    classifiesRole = filtersSFX || filtersBackground,
+                                    collectsTerms = collectsTerms,
+                                )
+                                parsed to parsed.usage
+                            }.first
+                        }
+                    }.awaitAll()
+                }
+                val mergedSegs = ArrayList<AidokuTranslatedSegment>(segments.size)
+                val mergedTerms = ArrayList<AidokuTerm>()
+                var pTok = 0
+                var cTok = 0
+                var anyUsage = false
+                for (r in results) {
+                    mergedSegs.addAll(r.translations)
+                    mergedTerms.addAll(r.terms)
+                    r.usage?.let {
+                        anyUsage = true
+                        pTok += it.promptTokens
+                        cTok += it.completionTokens
+                    }
+                }
+                AidokuPageTranslateResult(
+                    translations = mergedSegs,
+                    terms = mergedTerms,
+                    usage = if (anyUsage) Usage(pTok, cTok) else null,
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Exception) {
+            val error = safeHttpError(translationFailureCause(t))
+            runCatching { Log.e(TAG, "Aidoku translation failed; source retained: $error") }
+            AidokuPageTranslateResult(
+                translations = emptyList(),
+                error = error,
+                failure = translationFailure(t),
+            )
         }
     }
 
@@ -303,27 +453,110 @@ class LlmTranslator(
      * **脫掉思考參數重送一次**。代價＝該次請求用該模型的預設思考行為（可能較慢/較貴），
      * 但「能翻」遠優於「整章 400」。純參數協商、不改語意；只重試一次、避免無限退讓。
      */
-    private suspend fun request(messages: List<TranslationPrompt.Message>): Pair<String, Usage?> {
-        val validatedUrl = LlmProviders.validateLlmEndpointUrl(cfg.apiBase, cfg.provider, apiKey.isNotBlank())
-        val model = LlmProviders.migrateModel(cfg.provider, cfg.model).trim()
-        val key = "${validatedUrl.scheme}://${validatedUrl.host}:${validatedUrl.port}${validatedUrl.encodedPath}|${cfg.provider}|$model|${cfg.thinking}"
-        var params = LlmProviders.requestParams(cfg.provider, model, cfg.thinking, cfg.temperature)
-        if (isThinkingRejected(key)) params = params - THINKING_KEYS
-        var triedWithoutThinking = false
-        val result = retryTransientTranslationRequest {
-            try {
-                requestOnce(validatedUrl, messages, model, params)
-            } catch (e: HttpStatusFailure) {
-                if (!e.thinkingRejected || params.keys.none { it in THINKING_KEYS }) throw e
-                // Keep the negotiated parameters for any gateway retry of this same page.
-                params = params - THINKING_KEYS
-                triedWithoutThinking = true
-                runCatching { Log.w(TAG, "Thinking parameter rejected; retrying without it") }
-                requestOnce(validatedUrl, messages, model, params)
+    private suspend fun <T> executeWithRetryAndFallback(
+        call: suspend (endpoint: okhttp3.HttpUrl, model: String, key: String, params: Map<String, Any>, seed: Int) -> Pair<T, Usage?>,
+    ): Pair<T, Usage?> {
+        val primaryUrl = LlmProviders.validateLlmEndpointUrl(cfg.apiBase, cfg.provider, apiKey.isNotBlank())
+        val primaryModel = LlmProviders.migrateModel(cfg.provider, cfg.model).trim()
+        val fb = cfg.fallback
+        if (cfg.retryCount <= 0 && fb == null) {
+            return withTranslationRequestFailure {
+                val key = "${primaryUrl.scheme}://${primaryUrl.host}:${primaryUrl.port}${primaryUrl.encodedPath}|${cfg.provider}|$primaryModel|${cfg.thinking}"
+                var params = LlmProviders.requestParams(cfg.provider, primaryModel, cfg.thinking, cfg.temperature)
+                if (isThinkingRejected(key)) params = params - THINKING_KEYS
+                var triedWithoutThinking = false
+                val result = retryTransientTranslationRequest {
+                    try {
+                        call(primaryUrl, primaryModel, apiKey, params, 0)
+                    } catch (e: HttpStatusFailure) {
+                        if (!e.thinkingRejected || params.keys.none { it in THINKING_KEYS }) throw e
+                        params = params - THINKING_KEYS
+                        triedWithoutThinking = true
+                        runCatching { Log.w(TAG, "Thinking parameter rejected; retrying without it") }
+                        call(primaryUrl, primaryModel, apiKey, params, 0)
+                    }
+                }
+                if (triedWithoutThinking) rememberThinkingRejected(key)
+                result
             }
         }
-        if (triedWithoutThinking) rememberThinkingRejected(key)
-        return result
+
+        suspend fun attemptModel(
+            provider: String,
+            apiBase: String,
+            rawModel: String,
+            keyStr: String,
+            temperature: Double,
+            thinking: Boolean,
+            maxRetries: Int,
+        ): Pair<T, Usage?> {
+            val url = LlmProviders.validateLlmEndpointUrl(apiBase, provider, keyStr.isNotBlank())
+            val model = LlmProviders.migrateModel(provider, rawModel).trim()
+            val cacheKey = "${url.scheme}://${url.host}:${url.port}${url.encodedPath}|$provider|$model|$thinking"
+            var params = LlmProviders.requestParams(provider, model, thinking, temperature)
+            if (isThinkingRejected(cacheKey)) params = params - THINKING_KEYS
+            var seed = 0
+            var retryIdx = 0
+            while (true) {
+                try {
+                    return withTranslationRequestFailure {
+                        try {
+                            call(url, model, keyStr, params, seed)
+                        } catch (e: HttpStatusFailure) {
+                            if (!e.thinkingRejected || params.keys.none { it in THINKING_KEYS }) throw e
+                            params = params - THINKING_KEYS
+                            rememberThinkingRejected(cacheKey)
+                            runCatching { Log.w(TAG, "Thinking parameter rejected; retrying without it") }
+                            call(url, model, keyStr, params, seed)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (err: Exception) {
+                    val retryable = isUnusableReplyFailure(err) || isServerOrNetworkFailure(err)
+                    if (!retryable || retryIdx >= maxRetries) throw err
+                    seed += 1
+                    if (!isUnusableReplyFailure(err)) {
+                        val cause = translationFailureCause(err)
+                        val waitMs = if (cause is HttpStatusFailure && cause.retryAfterMillis > 0L) {
+                            cause.retryAfterMillis.coerceIn(1000L, 10_000L)
+                        } else {
+                            1000L
+                        }
+                        delay(waitMs)
+                    }
+                    retryIdx++
+                }
+            }
+        }
+
+        return try {
+            attemptModel(
+                provider = cfg.provider,
+                apiBase = cfg.apiBase,
+                rawModel = cfg.model,
+                keyStr = apiKey,
+                temperature = cfg.temperature,
+                thinking = cfg.thinking,
+                maxRetries = cfg.retryCount.coerceAtLeast(0),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Exception) {
+            if (fb == null || !(isUnusableReplyFailure(err) || isServerOrNetworkFailure(err))) throw err
+            val fbKey = fallbackApiKey ?: apiKey
+            val fbPreset = LlmProviders.byId(fb.provider)
+            val fbBase = LlmProviders.chatUrlOf(fbPreset, fb.apiBase)
+            attemptModel(
+                provider = fbPreset.id,
+                apiBase = fbBase,
+                rawModel = fb.model.ifBlank { fbPreset.defaultModel },
+                keyStr = fbKey,
+                temperature = fb.temperature,
+                thinking = fb.thinking,
+                maxRetries = fb.retryCount.coerceAtLeast(0),
+            )
+        }
     }
 
     private suspend fun requestOnce(
@@ -331,14 +564,12 @@ class LlmTranslator(
         messages: List<TranslationPrompt.Message>,
         model: String,
         params: Map<String, Any>,
+        bearerKey: String = apiKey,
     ): Pair<String, Usage?> = withContext(Dispatchers.IO) {
-        // 其餘欄位（temperature、思考開關…）交給 per-provider/per-model 的相容映射（[ParamRule]）決定「送不送 /
-        // 送什麼 / clamp 到哪」——各家能吃的欄位不一致（OpenAI reasoning 模型連 temperature 都拒收），
-        // 照單全送就是 400。model/messages/stream 是每家共通的三件、固定組。
         val body = TranslationPostBody(encodeRequestJson(model, messages, params).encodeUtf8())
         val req = Request.Builder()
             .url(validatedUrl)
-            .apply { if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey") }
+            .apply { if (bearerKey.isNotBlank()) header("Authorization", "Bearer $bearerKey") }
             .post(body)
             .build()
         val response = client.executeBounded(req)
@@ -394,6 +625,58 @@ class LlmTranslator(
     }
 
     companion object {
+        /**
+         * Splits [queries] into balanced contiguous chunks respecting [maxSegments] and [maxSourceBytes]
+         * (e.g., 33 segments -> `0..16`, `17..32`).
+         */
+        internal fun planTranslationChunks(
+            queries: List<String>,
+            maxSegments: Int = AidokuTranslationProtocol.MAXIMUM_SEGMENTS,
+            maxSourceBytes: Int = AidokuTranslationProtocol.MAXIMUM_SOURCE_BYTES,
+        ): List<IntRange> {
+            if (queries.isEmpty()) return emptyList()
+            val sizes = IntArray(queries.size) { queries[it].toByteArray(Charsets.UTF_8).size }
+            val totalBytes = sizes.fold(0L) { acc, s -> acc + s }
+            if (queries.size <= maxSegments && totalBytes <= maxSourceBytes.toLong()) {
+                return listOf(0 until queries.size)
+            }
+            val minByCount = (queries.size + maxSegments - 1) / maxSegments
+            val minByBytes = max(1, ceil(totalBytes.toDouble() / maxSourceBytes.toDouble()).toInt())
+            var parts = max(minByCount, minByBytes).coerceAtMost(queries.size)
+            while (parts < queries.size) {
+                val fits = (0 until parts).all { p ->
+                    val start = p * queries.size / parts
+                    val end = (p + 1) * queries.size / parts
+                    var bytes = 0L
+                    for (i in start until end) bytes += sizes[i]
+                    (end - start) <= maxSegments && bytes <= maxSourceBytes.toLong()
+                }
+                if (fits) break
+                parts++
+            }
+            return (0 until parts).map { p ->
+                val start = p * queries.size / parts
+                val end = (p + 1) * queries.size / parts
+                start until end
+            }.filter { !it.isEmpty() }
+        }
+
+        private fun isUnusableReplyFailure(err: Throwable): Boolean {
+            val f = (err as? ClassifiedTranslationFailure)?.failure ?: return false
+            return f.kind == FailureKind.INVALID_RESPONSE || f.kind == FailureKind.OUTPUT_LIMIT
+        }
+
+        private fun isServerOrNetworkFailure(err: Throwable): Boolean {
+            val cause = translationFailureCause(err)
+            return when (cause) {
+                is HttpStatusFailure -> cause.status in setOf(408, 409, 425, 429) || cause.status in 500..599
+                is java.io.InterruptedIOException, is java.net.SocketException, is java.net.UnknownHostException,
+                is javax.net.ssl.SSLException, is java.io.IOException,
+                -> true
+                else -> false
+            }
+        }
+
         private const val TAG = "LlmTranslator"
 
         /** 所有 provider 用來「開/關思考」的頂層欄位名（見 [LlmProviders.PARAM_RULES]）。自癒重試時整組脫掉。 */

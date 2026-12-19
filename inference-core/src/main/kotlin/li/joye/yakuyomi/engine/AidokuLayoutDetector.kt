@@ -76,6 +76,28 @@ data class AidokuRect(
         y1 = maxY - dy,
     )
 
+    fun offsetBy(dx: Double, dy: Double): AidokuRect = AidokuRect(
+        x0 = minX + dx,
+        y0 = minY + dy,
+        x1 = maxX + dx,
+        y1 = maxY + dy,
+    )
+
+    /** CoreGraphics-faithful inset: returns null if the rectangle collapses. */
+    fun insetByOrNull(dx: Double, dy: Double): AidokuRect? {
+        val nx0 = minX + dx
+        val ny0 = minY + dy
+        val nx1 = maxX - dx
+        val ny1 = maxY - dy
+        return if (nx0 <= nx1 && ny0 <= ny1) AidokuRect(nx0, ny0, nx1, ny1) else null
+    }
+
+    /** CoreGraphics-faithful `CGRect.contains(CGRect)`: false if receiver or other is null/empty/non-finite. */
+    fun containsRect(other: AidokuRect?): Boolean {
+        if (other == null || isEmpty || !isFinite || !other.isFinite) return false
+        return other.minX >= minX && other.maxX <= maxX && other.minY >= minY && other.maxY <= maxY
+    }
+
     fun integral(): AidokuRect = if (isEmpty) {
         this
     } else {

@@ -24,10 +24,31 @@ import kotlinx.coroutines.ensureActive
  * AOT I/O 契約（對齊 parity/inpaint_parity.py）：img∈[-1,1] 且洞歸零（m-i-t `img*(1-mask)`）、mask∈{0,1}(1=擦)、輸出∈[-1,1]。
  * LaMa（整頁縮 512 必糊）與 AOT 逐格（原生解析度·CPU 太貴）皆已退役移除；GPU/Vulkan 實測算不對 AOT-GAN（見 memory ncnn-vulkan-fp16）。
  */
-class Inpainter(
+class Inpainter private constructor(
     modelPath: String?,
-    private val cfg: InpainterConfig = InpainterConfig(),
+    private val cfg: InpainterConfig,
+    maskModelPath: String?,
+    loadSiblingMaskNet: Boolean,
 ) : AutoCloseable {
+
+    constructor(
+        modelPath: String?,
+        cfg: InpainterConfig = InpainterConfig(),
+    ) : this(modelPath, cfg, maskModelPath = null, loadSiblingMaskNet = true)
+
+    internal constructor(
+        modelPath: String?,
+        cfg: InpainterConfig,
+        maskModelPath: String?,
+    ) : this(modelPath, cfg, maskModelPath = maskModelPath, loadSiblingMaskNet = true)
+
+    internal constructor(
+        modelPath: String?,
+        cfg: InpainterConfig,
+        maskModelPath: String?,
+        loadSiblingMaskNet: Boolean,
+        @Suppress("UNUSED_PARAMETER") explicitFlag: Unit,
+    ) : this(modelPath, cfg, maskModelPath, loadSiblingMaskNet)
 
     @Volatile
     private var ncnnHandle: Long = 0L
@@ -38,25 +59,6 @@ class Inpainter(
     /** 實際生效的後端；無 adb 時由呼叫端寫進 log/圖確認。 */
     val ep: String = if (cfg.method == "boxfill") "CPU" else "NCNN-CPU"
     internal val bboxPad: Int get() = cfg.bboxPad
-
-    internal constructor(
-        modelPath: String?,
-        cfg: InpainterConfig,
-        maskModelPath: String?,
-    ) : this(modelPath, cfg) {
-        if (maskModelPath != null && maskNetHandle == 0L) {
-            try {
-                loadMaskNet(maskModelPath)
-            } catch (failure: Throwable) {
-                try {
-                    close()
-                } catch (cleanup: Throwable) {
-                    if (cleanup !== failure) failure.addSuppressed(cleanup)
-                }
-                throw failure
-            }
-        }
-    }
 
     init {
         try {
@@ -75,9 +77,13 @@ class Inpainter(
                 )
                 check(ncnnHandle != 0L) { "NCNN AOT 模型載入失敗：$modelPath" }
             }
-            val siblingMask = modelPath?.let { java.io.File(it).parentFile?.resolve("mask_unet_s6.ncnn.param") }
-            if (siblingMask != null && siblingMask.isFile && NcnnBackend.available) {
-                loadMaskNet(siblingMask.path)
+            if (maskModelPath != null) {
+                loadMaskNet(maskModelPath)
+            } else if (loadSiblingMaskNet) {
+                val siblingMask = modelPath?.let { java.io.File(it).parentFile?.resolve("mask_unet_s6.ncnn.param") }
+                if (siblingMask != null && siblingMask.isFile && NcnnBackend.available) {
+                    loadMaskNet(siblingMask.path)
+                }
             }
         } catch (failure: Throwable) {
             try {
@@ -430,6 +436,83 @@ class Inpainter(
      * Aidoku V2 Stage S6 precision glyph stroke mask builder using `mask_unet_s6` (when loaded)
      * plus `PipelineLineEnds` line-end refinement and `spare` kept-line protection.
      */
+    internal fun buildAidokuTightAndDilatedMasks(
+        input: AnalysisRgb,
+        erasedBlocks: List<AidokuBlock>,
+        keptBlocks: List<AidokuBlock>,
+        layout: List<AidokuLayoutRegion>,
+        checkActive: () -> Unit = {},
+    ): AidokuRemovalMask.MaskPair {
+        val hasMaskNet = handleLock.readLock().withLock { maskNetHandle != 0L }
+        val predictor: ((FloatArray, Int, Int) -> FloatArray?)? = if (hasMaskNet) {
+            { chw, aw, ah -> predictMaskUnet(chw, aw, ah) }
+        } else {
+            null
+        }
+        val outputDilation = (cfg.maskDilate / 2f).roundToInt().coerceAtLeast(1)
+        return AidokuRemovalMask.buildTightAndDilatedMasks(
+            input = input,
+            erasedBlocks = erasedBlocks,
+            keptBlocks = keptBlocks,
+            layout = layout,
+            predictMaskNet = predictor,
+            outputDilation = outputDilation,
+            threshold = AidokuRemovalMask.DEFAULT_THRESHOLD,
+            checkActive = checkActive,
+        )
+    }
+
+    /**
+     * Pure Aidoku S7 direct whole-page AOT inpainting over a single-pass dilated S6 byte mask.
+     * Preserves `page.density` and every unmasked original ARGB/alpha pixel verbatim; skips
+     * Yomitori FlatBackground/ContourMoat/overhang bypasses and marks erased regions `onArt = true`.
+     */
+    internal suspend fun inpaintAidokuDirectAot(
+        page: Bitmap,
+        input: AnalysisRgb,
+        maskBytes: ByteArray,
+        regions: List<TextRegion>,
+        checkActive: () -> Unit = {},
+    ): Bitmap {
+        val source = input.bitmap
+        val w = page.width
+        val h = page.height
+        require(source.width == w && source.height == h) { "RGB analysis dimensions differ" }
+        require(maskBytes.size >= w * h) { "S6 mask size mismatch" }
+        checkActive()
+        val result = page.copy(Bitmap.Config.ARGB_8888, true)
+        result.density = page.density
+        var transferred = false
+        return try {
+            for (region in regions) {
+                if (!region.preserveOriginal) region.onArt = true
+            }
+            var anyMasked = false
+            val total = w * h
+            for (i in 0 until total) {
+                if (maskBytes[i].toInt() != 0) {
+                    anyMasked = true
+                    break
+                }
+            }
+            if (anyMasked) {
+                inpaintWholeAotAspectPreserving(
+                    result = result,
+                    source = source,
+                    isMasked = { idx -> maskBytes[idx].toInt() != 0 },
+                    w = w,
+                    h = h,
+                    checkActive = checkActive,
+                )
+            }
+            currentCoroutineContext().ensureActive()
+            transferred = true
+            result
+        } finally {
+            if (!transferred) result.recycle()
+        }
+    }
+
     internal fun buildAidokuMask(
         input: AnalysisRgb,
         erasedBlocks: List<AidokuBlock>,
@@ -1344,6 +1427,22 @@ class Inpainter(
         w: Int,
         h: Int,
         checkActive: () -> Unit = {},
+    ) = inpaintWholeAotAspectPreserving(
+        result = result,
+        source = source,
+        isMasked = { idx -> (maskPx[idx] and 0xFF) > 127 },
+        w = w,
+        h = h,
+        checkActive = checkActive,
+    )
+
+    private fun inpaintWholeAotAspectPreserving(
+        result: Bitmap,
+        source: Bitmap,
+        isMasked: (Int) -> Boolean,
+        w: Int,
+        h: Int,
+        checkActive: () -> Unit = {},
     ) {
         val side = cfg.tileSize
         require(side > 0 && w > 0 && h > 0) { "Invalid AOT dimensions side=$side page=${w}x$h" }
@@ -1392,7 +1491,7 @@ class Inpainter(
                     colSumR[xx] += (argb ushr 16) and 0xFF
                     colSumG[xx] += (argb ushr 8) and 0xFF
                     colSumB[xx] += argb and 0xFF
-                    if ((maskPx[pageOff + xx] and 0xFF) > 127) colHit[xx] = true
+                    if (isMasked(pageOff + xx)) colHit[xx] = true
                 }
             }
             val spanY = yb - ya
@@ -1497,7 +1596,7 @@ class Inpainter(
             val totalPixels = rows * w
             var anyMasked = false
             for (i in 0 until totalPixels) {
-                if ((maskPx[baseOffset + i] and 0xFF) > 127) {
+                if (isMasked(baseOffset + i)) {
                     anyMasked = true
                     break
                 }
@@ -1516,7 +1615,7 @@ class Inpainter(
                 val r0Off = y0 * side
                 val r1Off = y1 * side
                 for (x in 0 until w) {
-                    if ((maskPx[pageRow + x] and 0xFF) <= 127) continue
+                    if (!isMasked(pageRow + x)) continue
                     val x0 = x0s[x]
                     val x1 = x1s[x]
                     val fx = dxs[x]
@@ -1690,5 +1789,8 @@ class Inpainter(
         private const val BITMAP_CHUNK_ROWS = 64
         private const val CONTOUR_MOAT_OUTER_FILL_RADIUS = 4
         private const val CONTOUR_MOAT_BORDER_PRESERVE_LUM = 140.0
+
+        fun withoutSiblingMaskNet(modelPath: String?, cfg: InpainterConfig): Inpainter =
+            Inpainter(modelPath, cfg, maskModelPath = null, loadSiblingMaskNet = false)
     }
 }

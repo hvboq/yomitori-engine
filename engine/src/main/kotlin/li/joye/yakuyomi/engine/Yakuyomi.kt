@@ -46,7 +46,16 @@ object Yakuyomi {
         apiKey: String?,
         config: EngineConfig = EngineConfig(),
         typeface: Typeface? = null,
-    ): TranslationEngine = build(models, alphabet, apiKey, config, typeface, null)
+    ): TranslationEngine = build(models, alphabet, apiKey, null, config, typeface, null)
+
+    fun createWithFallbackApiKey(
+        models: ModelSet,
+        alphabet: List<String>,
+        apiKey: String?,
+        fallbackApiKey: String?,
+        config: EngineConfig = EngineConfig(),
+        typeface: Typeface? = null,
+    ): TranslationEngine = build(models, alphabet, apiKey, fallbackApiKey, config, typeface, null)
 
     /**
      * Explicit diagnostics for this factory's owning [Ocr], using the supplied bounded collector.
@@ -61,13 +70,14 @@ object Yakuyomi {
         diagnostics: OcrSelectionDiagnostics,
         config: EngineConfig = EngineConfig(),
         typeface: Typeface? = null,
-    ): TranslationEngine = build(models, alphabet, apiKey, config, typeface, diagnostics)
+    ): TranslationEngine = build(models, alphabet, apiKey, null, config, typeface, diagnostics)
 
     @OptIn(InternalEngineApi::class)
     private fun build(
         models: ModelSet,
         alphabet: List<String>,
         apiKey: String?,
+        fallbackApiKey: String?,
         config: EngineConfig,
         typeface: Typeface?,
         diagnostics: OcrSelectionDiagnostics?,
@@ -97,7 +107,9 @@ object Yakuyomi {
             EngineTrace.log("create.inpainter")
             val inpainter = resources.own(Inpainter(models.aotInpainterNcnn, config.inpainter, models.maskUnetNcnn))
             // null explicitly disables translation; an empty key supports unauthenticated local servers.
-            val translator = apiKey?.let { resources.own(LlmTranslator(it, config.translator)) }
+            val translator = apiKey?.let {
+                resources.own(LlmTranslator(it, config.translator).apply { setFallbackApiKey(fallbackApiKey) })
+            }
             EngineTrace.log("create.done")
             Pipeline(detector, ocr, translator, inpainter, config, typeface).also { pipeline ->
                 pipeline.takeOwnershipOfTranslator(translator)

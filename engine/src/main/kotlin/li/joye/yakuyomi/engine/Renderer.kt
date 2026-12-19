@@ -44,10 +44,6 @@ object Renderer {
         renderAttempt(page, regions, cfg, tf, avoidProtected = true, targetLangName = targetLangName)
     }
 
-    private class ProtectedPixelOverlap : IllegalStateException(
-        "Translation overlaps a region whose original pixels must be preserved",
-    )
-
     private fun renderAttempt(
         page: Bitmap,
         regions: List<TextRegion>,
@@ -334,29 +330,6 @@ object Renderer {
         if (columns.isEmpty()) return emptyList()
         val obstacles = regions.mapIndexed { index, region -> index to bounds(region, !region.preserveOriginal) }.toMap()
         return planBubbleReflow(columns, obstacles, page.width, page.height, scanner)
-    }
-
-    /** A neighboring translation may expand across a protected caption; never commit such a page. */
-    private fun checkProtectedPixels(source: Bitmap, rendered: Bitmap, bounds: List<PixelBounds>) {
-        val maxWidth = bounds.maxOfOrNull { it.width } ?: return
-        val maxChunkRows = minOf(64, bounds.maxOf { (it.bottom - it.top).coerceAtLeast(1) })
-        val before = IntArray(maxWidth * maxChunkRows)
-        val after = IntArray(maxWidth * maxChunkRows)
-        for (box in bounds) {
-            val boxW = box.width
-            if (boxW <= 0 || box.top >= box.bottom) continue
-            var y = box.top
-            while (y < box.bottom) {
-                val rows = minOf(maxChunkRows, box.bottom - y)
-                source.getPixels(before, 0, boxW, box.left, y, boxW, rows)
-                rendered.getPixels(after, 0, boxW, box.left, y, boxW, rows)
-                val count = boxW * rows
-                for (i in 0 until count) {
-                    if (before[i] != after[i]) throw ProtectedPixelOverlap()
-                }
-                y += rows
-            }
-        }
     }
 
     private class RenderScratch {

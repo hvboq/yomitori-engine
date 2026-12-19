@@ -161,31 +161,63 @@ internal object AidokuRemovalMask {
      * Builds the page-sized tight glyph stroke mask [Bitmap] (`Color.WHITE` = glyph pixel, `Color.BLACK` = background)
      * and also returns the refined per-block line bounds so [TextRegion] bounding boxes cover any extended line ends.
      */
-    fun buildMaskBitmap(
+    data class MaskPair(
+        val tightBitmap: Bitmap,
+        val dilatedBytes: ByteArray,
+        val refinedErased: List<AidokuBlock>,
+    )
+
+    /**
+     * Builds both the tight (undilated) glyph [Bitmap] for persistence/diagnostics and the single-pass
+     * dilated byte mask for direct Aidoku AOT inpainting:
+     * - Runs MaskUNet once per block with `outputDilation = 0` and `pruneOutsideSeed = false`,
+     * - Copies `tightBytes` to `dilatedBytes` and dilates once by [outputDilation],
+     * - Runs [spare] AFTER dilation on `dilatedBytes` and also on `tightBytes`.
+     */
+    fun buildTightAndDilatedMasks(
         input: AnalysisRgb,
         erasedBlocks: List<AidokuBlock>,
         keptBlocks: List<AidokuBlock>,
         layout: List<AidokuLayoutRegion>,
         predictMaskNet: ((chw: FloatArray, width: Int, height: Int) -> FloatArray?)?,
-        outputDilation: Int = 0,
+        outputDilation: Int,
         threshold: Float = DEFAULT_THRESHOLD,
         checkActive: () -> Unit = {},
-    ): Pair<Bitmap, List<AidokuBlock>> {
+    ): MaskPair {
         val bitmap = input.bitmap
         val pageW = bitmap.width
         val pageH = bitmap.height
-        val maskBytes = ByteArray(pageW * pageH)
+        val tightBytes = ByteArray(pageW * pageH)
         val refinedErased = buildMaskBytes(
             bitmap = bitmap,
             erasedBlocks = erasedBlocks,
             keptBlocks = keptBlocks,
             layout = layout,
-            outMask = maskBytes,
+            outMask = tightBytes,
             predictMaskNet = predictMaskNet,
-            outputDilation = outputDilation,
+            outputDilation = 0,
             threshold = threshold,
+            pruneOutsideSeed = false,
+            applySpare = false,
+            framePaddingDilation = outputDilation,
             checkActive = checkActive,
         )
+        val dilatedBytes = tightBytes.copyOf()
+        if (outputDilation > 0) {
+            dilateByteMask(dilatedBytes, pageW, pageH, outputDilation)
+        }
+        spare(dilatedBytes, pageW, pageH, kept = keptBlocks, erased = refinedErased)
+        spare(tightBytes, pageW, pageH, kept = keptBlocks, erased = refinedErased)
+        val outBmp = encodeMaskBitmap(tightBytes, pageW, pageH, checkActive)
+        return MaskPair(tightBitmap = outBmp, dilatedBytes = dilatedBytes, refinedErased = refinedErased)
+    }
+
+    private fun encodeMaskBitmap(
+        maskBytes: ByteArray,
+        pageW: Int,
+        pageH: Int,
+        checkActive: () -> Unit = {},
+    ): Bitmap {
         val outBmp = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888)
         var transferred = false
         try {
@@ -202,10 +234,41 @@ internal object AidokuRemovalMask {
                 outBmp.setPixels(rowPixels, 0, pageW, 0, y0, pageW, rows)
             }
             transferred = true
-            return outBmp to refinedErased
+            return outBmp
         } finally {
             if (!transferred) outBmp.recycle()
         }
+    }
+
+    fun buildMaskBitmap(
+        input: AnalysisRgb,
+        erasedBlocks: List<AidokuBlock>,
+        keptBlocks: List<AidokuBlock>,
+        layout: List<AidokuLayoutRegion>,
+        predictMaskNet: ((chw: FloatArray, width: Int, height: Int) -> FloatArray?)?,
+        outputDilation: Int = 0,
+        threshold: Float = DEFAULT_THRESHOLD,
+        pruneOutsideSeed: Boolean = true,
+        checkActive: () -> Unit = {},
+    ): Pair<Bitmap, List<AidokuBlock>> {
+        val bitmap = input.bitmap
+        val pageW = bitmap.width
+        val pageH = bitmap.height
+        val maskBytes = ByteArray(pageW * pageH)
+        val refinedErased = buildMaskBytes(
+            bitmap = bitmap,
+            erasedBlocks = erasedBlocks,
+            keptBlocks = keptBlocks,
+            layout = layout,
+            outMask = maskBytes,
+            predictMaskNet = predictMaskNet,
+            outputDilation = outputDilation,
+            threshold = threshold,
+            pruneOutsideSeed = pruneOutsideSeed,
+            checkActive = checkActive,
+        )
+        val outBmp = encodeMaskBitmap(maskBytes, pageW, pageH, checkActive)
+        return outBmp to refinedErased
     }
 
     internal fun buildMaskBytes(
@@ -217,6 +280,9 @@ internal object AidokuRemovalMask {
         predictMaskNet: ((chw: FloatArray, width: Int, height: Int) -> FloatArray?)?,
         outputDilation: Int = 0,
         threshold: Float = DEFAULT_THRESHOLD,
+        pruneOutsideSeed: Boolean = true,
+        applySpare: Boolean = true,
+        framePaddingDilation: Int = outputDilation,
         checkActive: () -> Unit = {},
     ): List<AidokuBlock> {
         val width = bitmap.width
@@ -265,7 +331,7 @@ internal object AidokuRemovalMask {
 
         // Order blocks largest-frame-first and segment sequentially (each forward uses minimal ROI memory).
         val geometries = refinedTargets.indices.map { idx ->
-            geometry(refinedTargets[idx], width, height, outputDilation, extendedSeedsByTarget[idx])
+            geometry(refinedTargets[idx], width, height, framePaddingDilation, extendedSeedsByTarget[idx])
         }
         val order = geometries.indices.sortedByDescending { geometries[it]?.frame?.pixels ?: 0 }
         for (idx in order) {
@@ -279,6 +345,7 @@ internal object AidokuRemovalMask {
                 predictMaskNet = predictMaskNet,
                 outputDilation = outputDilation,
                 threshold = threshold,
+                pruneOutsideSeed = pruneOutsideSeed,
             ) ?: continue
             val f = blockMask.frame
             for (y in 0 until f.height) {
@@ -292,7 +359,9 @@ internal object AidokuRemovalMask {
             }
         }
 
-        spare(outMask, width, height, kept = keptBlocks, erased = refinedTargets)
+        if (applySpare) {
+            spare(outMask, width, height, kept = keptBlocks, erased = refinedTargets)
+        }
         return refinedTargets
     }
 
@@ -332,6 +401,7 @@ internal object AidokuRemovalMask {
         predictMaskNet: ((chw: FloatArray, width: Int, height: Int) -> FloatArray?)?,
         outputDilation: Int,
         threshold: Float,
+        pruneOutsideSeed: Boolean = true,
     ): BlockMask? {
         val frame = geometry.frame
         if (predictMaskNet == null || frame.pixels > MAXIMUM_BLOCK_PIXELS) {
@@ -439,25 +509,27 @@ internal object AidokuRemovalMask {
                 }
             }
         }
-        val seedPlane = regions.poly.copyOf().also { plane ->
-            for (i in geometry.polygons.size until geometry.seedPolygons.size) {
-                fillPolygon(
-                    geometry.seedPolygons[i].map { Pt(it.x - frame.x.toFloat(), it.y - frame.y.toFloat()) },
-                    plane,
-                    w,
-                    h,
-                )
+        if (pruneOutsideSeed) {
+            val seedPlane = regions.poly.copyOf().also { plane ->
+                for (i in geometry.polygons.size until geometry.seedPolygons.size) {
+                    fillPolygon(
+                        geometry.seedPolygons[i].map { Pt(it.x - frame.x.toFloat(), it.y - frame.y.toFloat()) },
+                        plane,
+                        w,
+                        h,
+                    )
+                }
+                for (end in geometry.lineEnds) {
+                    fillPolygon(
+                        end.map { Pt(it.x - frame.x.toFloat(), it.y - frame.y.toFloat()) },
+                        plane,
+                        w,
+                        h,
+                    )
+                }
             }
-            for (end in geometry.lineEnds) {
-                fillPolygon(
-                    end.map { Pt(it.x - frame.x.toFloat(), it.y - frame.y.toFloat()) },
-                    plane,
-                    w,
-                    h,
-                )
-            }
+            pruneDisconnectedOutsideSeed(mask, seedPlane, w, h)
         }
-        pruneDisconnectedOutsideSeed(mask, seedPlane, w, h)
         if (outputDilation > 0) {
             dilateByteMask(mask, w, h, outputDilation)
         }
