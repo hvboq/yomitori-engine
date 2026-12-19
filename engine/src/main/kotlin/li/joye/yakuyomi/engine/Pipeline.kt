@@ -711,7 +711,7 @@ class Pipeline(
                         currentCoroutineContext().ensureActive()
                         stage = "render"
                         val tRn = System.currentTimeMillis()
-                        rendered = Renderer.render(requireNotNull(cleaned), regions, cfg.render, typeface)
+                        rendered = Renderer.render(requireNotNull(cleaned), regions, cfg.render, typeface, cfg.translator.toLangName)
                         renderMs = System.currentTimeMillis() - tRn
                         cleaned.takeIf { it !== page }?.recycle()
                         cleaned = null

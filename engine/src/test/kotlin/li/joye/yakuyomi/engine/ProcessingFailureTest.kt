@@ -406,6 +406,14 @@ class ProcessingFailureTest {
         assertTrue(isJapaneseTargetLanguage("Japanese (casual)"))
         assertTrue(isJapaneseTargetLanguage("日本語（口語）"))
         assertFalse(isJapaneseTargetLanguage("Korean"))
+
+        // Target-language-aware display rendering preserves Japanese text with Latin/Greek/other marks
+        // while still sanitizing non-Japanese or unspecified historical renders.
+        assertEquals("αっす！", displayTextForRender("αっす！", "Japanese"))
+        assertEquals("No…っ", displayTextForRender("No…っ", "日本語"))
+        assertEquals("싫어…", displayTextForRender("싫어…っ", "Korean"))
+        assertEquals("싫어…", displayTextForRender("싫어…っ", null))
+        assertEquals("No… don't…", displayTextForRender("No… don't…っ", "English"))
     }
 
     private companion object {

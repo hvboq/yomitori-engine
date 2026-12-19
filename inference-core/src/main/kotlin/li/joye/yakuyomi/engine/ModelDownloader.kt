@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -18,6 +19,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -181,6 +183,7 @@ object ModelDownloader {
         hash: (File, () -> Unit) -> String,
         onFilePublished: (RemoteModel) -> Unit,
         onProgress: (ModelProgress) -> Unit,
+        retryDelay: suspend (Int) -> Unit = { attempt -> delay(1_000L * attempt) },
     ): Map<String, File> = withContext(Dispatchers.IO) {
         validateModels(models)
         require(!Files.isSymbolicLink(destDir.toPath())) { "Model directory is a symbolic link" }
@@ -195,9 +198,9 @@ object ModelDownloader {
                 currentCoroutineContext().ensureActive()
                 if (group.size == 1) {
                     val model = group.single()
-                    ensureFile(model, childFile(root, model.name), httpClient, hash, onFilePublished, onProgress)
+                    ensureFile(model, childFile(root, model.name), httpClient, hash, onFilePublished, onProgress, retryDelay)
                 } else {
-                    ensureFamily(root, param, group, httpClient, hash, onFilePublished, onProgress)
+                    ensureFamily(root, param, group, httpClient, hash, onFilePublished, onProgress, retryDelay)
                 }
             }
         }
@@ -254,9 +257,10 @@ object ModelDownloader {
         hash: (File, () -> Unit) -> String,
         published: (RemoteModel) -> Unit,
         progress: (ModelProgress) -> Unit,
+        retryDelay: suspend (Int) -> Unit = { attempt -> delay(1_000L * attempt) },
     ) {
         try {
-            if (!matches(dest, model, hash)) downloadOne(model, dest, client, published, progress)
+            if (!matches(dest, model, hash)) downloadOne(model, dest, client, published, progress, retryDelay)
             currentCoroutineContext().ensureActive()
             progress(ModelProgress.Done(model.role, model.name))
         } catch (e: CancellationException) {
@@ -275,6 +279,7 @@ object ModelDownloader {
         hash: (File, () -> Unit) -> String,
         published: (RemoteModel) -> Unit,
         progress: (ModelProgress) -> Unit,
+        retryDelay: suspend (Int) -> Unit = { attempt -> delay(1_000L * attempt) },
     ) {
         val stage = File(root, UPDATE_PREFIX + param)
         val changed = mutableListOf<RemoteModel>()
@@ -289,7 +294,7 @@ object ModelDownloader {
                     if (partialModelName(file.name) == model.name && !file.isDirectory) file.delete()
                 }
                 // Recheck any verified file left by an interrupted attempt against this manifest.
-                ensureFile(model, childFile(stage, model.name), client, hash, {}, progress)
+                ensureFile(model, childFile(stage, model.name), client, hash, {}, progress, retryDelay)
                 changed += model
             }
         }
@@ -401,57 +406,148 @@ object ModelDownloader {
         Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
-    /** 串流下載到 `<name>.part` 再 rename（避免半成品被當完整檔）。 */
+    /** 串流下載到 `<name>.part` 再 rename（避免半成品被當完整檔；支援暫時性 IO 中斷後的 HTTP Range 續傳與重試）。 */
     private suspend fun downloadOne(
         m: RemoteModel,
         dest: File,
         httpClient: OkHttpClient,
         onFilePublished: (RemoteModel) -> Unit,
         onProgress: (ModelProgress) -> Unit,
+        retryDelay: suspend (Int) -> Unit = { attempt -> delay(1_000L * attempt) },
     ) {
         val context = currentCoroutineContext()
         val downloadClient = downloadClientFor(httpClient)
-        val req = Request.Builder().url(m.url).get().build()
-        execute(downloadClient, req) { resp ->
-            if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
-            val body = resp.body
-            require(body.contentLength() == -1L || body.contentLength() == m.size) { "Model size mismatch" }
-            val total = m.size
-            // Unique staging files avoid clobbering other attempts or following a preexisting symlink.
-            val tmp = File.createTempFile("${dest.name}.", ".part", dest.parentFile)
-            try {
-                val digest = MessageDigest.getInstance("SHA-256")
-                var acc = 0L
-                body.byteStream().use { input ->
-                    tmp.outputStream().use { output ->
+        val total = m.size
+        // Unique staging files avoid clobbering other attempts or following a preexisting symlink.
+        val tmp = File.createTempFile("${dest.name}.", ".part", dest.parentFile)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var acc = 0L
+            var lastReport = 0L
+            var forceRestart = false
+            var attempt = 0
+            while (acc < total) {
+                context.ensureActive()
+                val reqBuilder = Request.Builder().url(m.url).get()
+                val requestingRange = acc > 0L && !forceRestart
+                if (requestingRange) {
+                    reqBuilder.header("Range", "bytes=$acc-${total - 1}")
+                }
+                try {
+                    execute(downloadClient, reqBuilder.build()) { resp ->
+                        val expectedOffset: Long
+                        val append: Boolean
+                        when {
+                            requestingRange && resp.code == 206 -> {
+                                parseValidPartialContentRange(
+                                    headerValue = resp.header("Content-Range"),
+                                    expectedStart = acc,
+                                    expectedEnd = total - 1,
+                                    expectedTotal = total,
+                                )
+                                val remaining = total - acc
+                                val contentLength = resp.body.contentLength()
+                                require(contentLength == -1L || contentLength == remaining) {
+                                    "Partial model size mismatch"
+                                }
+                                expectedOffset = acc
+                                append = true
+                            }
+                            resp.code == 200 -> {
+                                val contentLength = resp.body.contentLength()
+                                require(contentLength == -1L || contentLength == total) { "Model size mismatch" }
+                                acc = 0L
+                                lastReport = 0L
+                                digest.reset()
+                                expectedOffset = 0L
+                                append = false
+                            }
+                            requestingRange && resp.code == 416 -> {
+                                acc = 0L
+                                lastReport = 0L
+                                digest.reset()
+                                forceRestart = true
+                                return@execute
+                            }
+                            else -> throw RuntimeException("HTTP ${resp.code}")
+                        }
+                        forceRestart = false
                         val buf = ByteArray(1 shl 16)
-                        var lastReport = 0L
-                        while (true) {
-                            context.ensureActive()
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            require(acc + read <= m.size) { "Model exceeds declared size" }
-                            output.write(buf, 0, read)
-                            digest.update(buf, 0, read)
-                            acc += read
-                            if (acc - lastReport >= (1 shl 20)) { // 每 ~1MB 回報
-                                onProgress(ModelProgress.Downloading(m.role, m.name, acc, total))
-                                lastReport = acc
+                        resp.body.byteStream().use { input ->
+                            FileOutputStream(tmp, append).use { output ->
+                                while (true) {
+                                    context.ensureActive()
+                                    val read = input.read(buf)
+                                    if (read < 0) break
+                                    require(acc + read <= total) { "Model exceeds declared size" }
+                                    output.write(buf, 0, read)
+                                    digest.update(buf, 0, read)
+                                    acc += read
+                                    if (acc - lastReport >= (1 shl 20)) { // 每 ~1MB 回報
+                                        onProgress(ModelProgress.Downloading(m.role, m.name, acc, total))
+                                        lastReport = acc
+                                    }
+                                }
                             }
                         }
+                        if (acc == expectedOffset && acc < total) {
+                            throw IOException("Unexpected empty model response stream")
+                        }
                     }
+                    if (forceRestart) {
+                        attempt++
+                        if (attempt >= MAX_TRANSFER_ATTEMPTS) throw IOException("HTTP 416 after restart")
+                        continue
+                    }
+                    if (acc < total) {
+                        attempt++
+                        if (attempt >= MAX_TRANSFER_ATTEMPTS) {
+                            require(acc == total) { "Model size mismatch" }
+                        }
+                        retryDelay(attempt)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Error) {
+                    throw e
+                } catch (e: IllegalArgumentException) {
+                    throw e
+                } catch (e: IOException) {
+                    attempt++
+                    if (attempt >= MAX_TRANSFER_ATTEMPTS) throw e
+                    retryDelay(attempt)
                 }
-                require(acc == m.size) { "Model size mismatch" }
-                onProgress(ModelProgress.Verifying(m.role, m.name))
-                val got = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-                require(got == m.sha256) { "sha256 mismatch" }
-                context.ensureActive()
-                // Validate before publication; failed transfers must leave the previous model intact.
-                ModelFileAccess.withStableNames { atomicMove(tmp, dest) }
-                onFilePublished(m)
-            } finally {
-                tmp.delete()
             }
+            require(acc == total) { "Model size mismatch" }
+            onProgress(ModelProgress.Verifying(m.role, m.name))
+            val got = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            require(got == m.sha256) { "sha256 mismatch" }
+            context.ensureActive()
+            // Validate before publication; failed transfers must leave the previous model intact.
+            ModelFileAccess.withStableNames { atomicMove(tmp, dest) }
+            onFilePublished(m)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    internal fun parseValidPartialContentRange(
+        headerValue: String?,
+        expectedStart: Long,
+        expectedEnd: Long,
+        expectedTotal: Long,
+    ) {
+        val raw = headerValue?.trim() ?: throw IllegalArgumentException("Missing Content-Range for HTTP 206")
+        val match = CONTENT_RANGE_PATTERN.matchEntire(raw)
+            ?: throw IllegalArgumentException("Invalid Content-Range for HTTP 206")
+        val start = match.groupValues[1].toLongOrNull()
+            ?: throw IllegalArgumentException("Invalid Content-Range start")
+        val end = match.groupValues[2].toLongOrNull()
+            ?: throw IllegalArgumentException("Invalid Content-Range end")
+        val total = match.groupValues[3].toLongOrNull()
+            ?: throw IllegalArgumentException("Invalid Content-Range total")
+        require(start == expectedStart && end == expectedEnd && total == expectedTotal) {
+            "Mismatched Content-Range for HTTP 206"
         }
     }
 
@@ -513,6 +609,8 @@ object ModelDownloader {
     private const val MAX_MANIFEST_BYTES = 1024L * 1024L
     private const val MAX_MODEL_BYTES = 1024L * 1024L * 1024L
     private const val MAX_MODELS = 64
+    private const val MAX_TRANSFER_ATTEMPTS = 3
+    private val CONTENT_RANGE_PATTERN = Regex("""bytes (\d+)-(\d+)/(\d+)""")
 
     /** 串流算 sha256（64KB buffer，不把整顆模型讀進 heap）。 */
     fun sha256(file: File): String = sha256(file) {}

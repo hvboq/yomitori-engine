@@ -29,17 +29,19 @@ enum class TextOrientation { VERTICAL, HORIZONTAL, AUTO }
  */
 object Renderer {
 
+    @JvmOverloads
     fun render(
         page: Bitmap,
         regions: List<TextRegion>,
         cfg: RenderConfig = RenderConfig(),
         tf: Typeface? = null,
+        targetLangName: String? = null,
     ): Bitmap = try {
-        renderAttempt(page, regions, cfg, tf, avoidProtected = false)
+        renderAttempt(page, regions, cfg, tf, avoidProtected = false, targetLangName = targetLangName)
     } catch (_: ProtectedPixelOverlap) {
         // Preserve every previously valid layout. Only an actual protected-pixel change
         // permits one fresh rendering pass with stricter font fitting; no OCR or API work repeats.
-        renderAttempt(page, regions, cfg, tf, avoidProtected = true)
+        renderAttempt(page, regions, cfg, tf, avoidProtected = true, targetLangName = targetLangName)
     }
 
     private class ProtectedPixelOverlap : IllegalStateException(
@@ -52,6 +54,7 @@ object Renderer {
         cfg: RenderConfig,
         tf: Typeface?,
         avoidProtected: Boolean,
+        targetLangName: String?,
     ): Bitmap {
         val out = page.copy(Bitmap.Config.ARGB_8888, true)
         try {
@@ -62,7 +65,7 @@ object Renderer {
                 color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 4f
                 isAntiAlias = true; typeface = face
             }
-            val reflow = horizontalReflow(page, regions, cfg)
+            val reflow = horizontalReflow(page, regions, cfg, targetLangName)
             val reserved = reflow.map { RectF(it.bounds.left.toFloat(), it.bounds.top.toFloat(), it.bounds.right.toFloat(), it.bounds.bottom.toFloat()) }
             // The ordinary pass keeps its existing pixel acceptance, including whitespace and
             // rotated glyph gaps. Conservative bounds constrain only a recovery that was needed.
@@ -106,7 +109,7 @@ object Renderer {
                 val area = reflowByMember[index]
                 if (area != null && index !in reflowLeaders) continue
                 val text = area?.text
-                    ?: region.translatedText.takeIf { it.isNotBlank() }?.let(::dropLeftoverKanaMarksForDisplay)
+                    ?: region.translatedText.takeIf { it.isNotBlank() }?.let { displayTextForRender(it, targetLangName) }
                     ?: region.sourceText
                 if (text.isBlank()) continue
                 check(region.x1 - region.x0 >= 8f && region.y1 - region.y0 >= 8f) {
@@ -161,7 +164,12 @@ object Renderer {
         }
     }
 
-    private fun horizontalReflow(page: Bitmap, regions: List<TextRegion>, cfg: RenderConfig): List<ReflowArea> {
+    private fun horizontalReflow(
+        page: Bitmap,
+        regions: List<TextRegion>,
+        cfg: RenderConfig,
+        targetLangName: String?,
+    ): List<ReflowArea> {
         if (cfg.orientation == TextOrientation.VERTICAL) return emptyList()
         fun bounds(region: TextRegion, expand: Boolean): PixelBounds {
             val padX = if (expand) (region.x1 - region.x0) * maxOf(0f, cfg.expandW - 1f) / 2f else 0f
@@ -312,7 +320,9 @@ object Renderer {
             return trials.firstOrNull { scanner.isRectClear(it) } ?: box
         }
         val columns = regions.mapIndexedNotNull { index, region ->
-            val text = region.translatedText.takeIf { it.isNotBlank() }?.let(::dropLeftoverKanaMarksForDisplay).orEmpty()
+            val text = region.translatedText.takeIf { it.isNotBlank() }
+                ?.let { displayTextForRender(it, targetLangName) }
+                .orEmpty()
             val rawBox = bounds(region, false)
             if (region.preserveOriginal || region.direction != "v" || abs(region.angle) >= 1f ||
                 !hasHangul(text) || rawBox.width < 8 || rawBox.bottom - rawBox.top < 8

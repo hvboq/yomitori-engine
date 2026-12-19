@@ -182,6 +182,14 @@ internal fun dropLeftoverKanaMarksForDisplay(text: String): String {
     return if (stripped.hasTranslationContent()) stripped else text
 }
 
+/** Applies display-time kana mark cleanup unless the configured target language is Japanese. */
+internal fun displayTextForRender(translatedText: String, targetLangName: String?): String =
+    if (isJapaneseTargetLanguage(targetLangName)) {
+        translatedText
+    } else {
+        dropLeftoverKanaMarksForDisplay(translatedText)
+    }
+
 /** Strips stray trailing `</code>`, `(※...)` notes, dangling `<`, and leftover kana marks on non-Japanese replies. */
 internal fun sanitizeModelTranslationArtifacts(
     source: String,

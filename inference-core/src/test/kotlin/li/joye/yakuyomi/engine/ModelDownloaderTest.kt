@@ -1,6 +1,8 @@
 package li.joye.yakuyomi.engine
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
@@ -16,6 +18,9 @@ import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -738,6 +743,287 @@ class ModelDownloaderTest {
         } finally {
             baseHttp.dispatcher.executorService.shutdown()
             baseHttp.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun midTransferIoFailureResumesViaHttp206RangeWithoutRewritingDownloadedBytes() = runBlocking {
+        val dir = Files.createTempDirectory("model-range-resume").toFile()
+        val payload = ByteArray(4096) { i -> ((i * 31 + 7) and 0xff).toByte() }
+        val entry = model(payload)
+        val requests = CopyOnWriteArrayList<String?>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val range = chain.request().header("Range")
+            requests.add(range)
+            if (range == null) {
+                val firstHalf = payload.copyOfRange(0, 1500)
+                val failingBody = object : ResponseBody() {
+                    override fun contentType() = null
+                    override fun contentLength() = payload.size.toLong()
+                    override fun source(): okio.BufferedSource {
+                        var sent = false
+                        return object : Source {
+                            override fun read(sink: Buffer, byteCount: Long): Long {
+                                if (!sent) {
+                                    sent = true
+                                    sink.write(firstHalf)
+                                    return firstHalf.size.toLong()
+                                }
+                                throw IOException("simulated mid-stream reset")
+                            }
+
+                            override fun timeout() = Timeout.NONE
+                            override fun close() = Unit
+                        }.buffer()
+                    }
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(failingBody)
+                    .build()
+            } else {
+                assertEquals("bytes=1500-4095", range)
+                val rest = payload.copyOfRange(1500, payload.size)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes 1500-4095/4096")
+                    .body(rest.toResponseBody())
+                    .build()
+            }
+        }.build()
+        val progress = CopyOnWriteArrayList<ModelProgress>()
+        val published = CopyOnWriteArrayList<String>()
+        try {
+            val out = ModelDownloader.ensure(
+                models = listOf(entry),
+                destDir = dir,
+                httpClient = http,
+                hash = ModelDownloader::sha256,
+                onFilePublished = { published += it.name },
+                onProgress = { progress += it },
+                retryDelay = {},
+            )
+            assertEquals(listOf<String?>(null, "bytes=1500-4095"), requests)
+            assertArrayEquals(payload, out.getValue(entry.role).readBytes())
+            assertEquals(listOf(entry.name), published)
+            assertEquals(setOf(entry.name), dir.list()!!.toSet())
+            assertTrue(progress.any { it is ModelProgress.Verifying })
+            assertTrue(progress.any { it is ModelProgress.Done })
+        } finally {
+            dir.deleteRecursively()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun midTransferResumeFallsBackCleanlyWhenServerReturnsHttp200InsteadOf206() = runBlocking {
+        val dir = Files.createTempDirectory("model-range-200").toFile()
+        val payload = ByteArray(2048) { i -> ((i * 17 + 3) and 0xff).toByte() }
+        val entry = model(payload)
+        var callCount = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            callCount++
+            if (callCount == 1) {
+                val partialSource = object : Source {
+                    var sent = false
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        if (!sent) {
+                            sent = true
+                            sink.write(payload, 0, 512)
+                            return 512L
+                        }
+                        throw IOException("simulated drop after 512 bytes")
+                    }
+
+                    override fun timeout() = Timeout.NONE
+                    override fun close() = Unit
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(object : ResponseBody() {
+                        override fun contentType() = null
+                        override fun contentLength() = payload.size.toLong()
+                        override fun source() = partialSource.buffer()
+                    })
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(payload.toResponseBody())
+                    .build()
+            }
+        }.build()
+        try {
+            val out = ModelDownloader.ensure(
+                models = listOf(entry),
+                destDir = dir,
+                httpClient = http,
+                hash = ModelDownloader::sha256,
+                onFilePublished = {},
+                onProgress = {},
+                retryDelay = {},
+            )
+            assertEquals(2, callCount)
+            assertArrayEquals(payload, out.getValue(entry.role).readBytes())
+        } finally {
+            dir.deleteRecursively()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun mismatchedHttp206ContentRangeFailsClosedAndPreservesExistingModel() = runBlocking {
+        val dir = Files.createTempDirectory("model-range-bad").toFile()
+        val payload = ByteArray(1024) { 5 }
+        val entry = model(payload)
+        val existing = dir.resolve(entry.name).apply { writeBytes(byteArrayOf(9, 9, 9)) }
+        var callCount = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            callCount++
+            if (callCount == 1) {
+                val partialSource = object : Source {
+                    var sent = false
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        if (!sent) {
+                            sent = true
+                            sink.write(payload, 0, 256)
+                            return 256L
+                        }
+                        throw IOException("simulated drop")
+                    }
+
+                    override fun timeout() = Timeout.NONE
+                    override fun close() = Unit
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(object : ResponseBody() {
+                        override fun contentType() = null
+                        override fun contentLength() = payload.size.toLong()
+                        override fun source() = partialSource.buffer()
+                    })
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(206)
+                    .message("Partial Content")
+                    .header("Content-Range", "bytes 0-1023/1024")
+                    .body(payload.copyOfRange(256, 1024).toResponseBody())
+                    .build()
+            }
+        }.build()
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking {
+                    ModelDownloader.ensure(
+                        models = listOf(entry),
+                        destDir = dir,
+                        httpClient = http,
+                        hash = ModelDownloader::sha256,
+                        onFilePublished = {},
+                        onProgress = {},
+                        retryDelay = {},
+                    )
+                }
+            }
+            assertEquals(2, callCount)
+            assertArrayEquals(byteArrayOf(9, 9, 9), existing.readBytes())
+            assertEquals(listOf(entry.name), dir.list()!!.toList())
+        } finally {
+            dir.deleteRecursively()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        }
+    }
+
+    @Test fun cancellationDuringTransferPropagatesImmediatelyWithoutRetryAndDeletesPartFile() = runBlocking {
+        val dir = Files.createTempDirectory("model-range-cancel").toFile()
+        val payload = ByteArray(4096) { i -> ((i * 11 + 5) and 0xff).toByte() }
+        val entry = model(payload)
+        val callCount = AtomicInteger(0)
+        val retryCalled = AtomicBoolean(false)
+        val secondReadEntered = CountDownLatch(1)
+        val allowSecondRead = CountDownLatch(1)
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            callCount.incrementAndGet()
+            var chunk = 0
+            val blockingSource = object : Source {
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    chunk++
+                    return if (chunk == 1) {
+                        sink.write(payload, 0, 1024)
+                        1024L
+                    } else {
+                        secondReadEntered.countDown()
+                        allowSecondRead.await(5, TimeUnit.SECONDS)
+                        sink.write(payload, 1024, 1024)
+                        1024L
+                    }
+                }
+
+                override fun timeout() = Timeout.NONE
+                override fun close() = Unit
+            }
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(object : ResponseBody() {
+                    override fun contentType() = null
+                    override fun contentLength() = payload.size.toLong()
+                    override fun source() = blockingSource.buffer()
+                })
+                .build()
+        }.build()
+        try {
+            val captured = CompletableDeferred<Throwable?>()
+            val job = launch(Dispatchers.IO) {
+                try {
+                    ModelDownloader.ensure(
+                        models = listOf(entry),
+                        destDir = dir,
+                        httpClient = http,
+                        hash = ModelDownloader::sha256,
+                        onFilePublished = {},
+                        onProgress = {},
+                        retryDelay = { retryCalled.set(true) },
+                    )
+                    captured.complete(null)
+                } catch (t: Throwable) {
+                    captured.complete(t)
+                }
+            }
+            assertTrue(secondReadEntered.await(5, TimeUnit.SECONDS))
+            assertTrue(dir.listFiles().orEmpty().any { it.name.startsWith("${entry.name}.") && it.name.endsWith(".part") })
+            job.cancel()
+            allowSecondRead.countDown()
+            job.join()
+            assertTrue(captured.await() is CancellationException)
+            assertEquals(1, callCount.get())
+            assertFalse(retryCalled.get())
+            assertEquals(emptyList<String>(), dir.list()!!.toList())
+        } finally {
+            allowSecondRead.countDown()
+            dir.deleteRecursively()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
         }
     }
 

@@ -1,0 +1,72 @@
+name: Engine CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build and unit-test engine modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Validate models.json
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("models.json").read_text(encoding="utf-8"))
+          if not data:
+              raise SystemExit("models.json must not be empty")
+          print(f"models.json valid ({type(data).__name__}, {len(data)} top-level entries)")
+          PY
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install NDK and CMake
+        run: yes | sdkmanager "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Assemble debug modules
+        run: ./gradlew :inference-core:assembleDebug :engine:assembleDebug :nightread-android:assembleDebug :app-sandbox:assembleDebug --no-daemon --stacktrace --console=plain
+
+      - name: Run JVM unit tests
+        run: ./gradlew :inference-core:testDebugUnitTest :engine:testDebugUnitTest :nightread-android:testDebugUnitTest --no-daemon --stacktrace --console=plain
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-test-reports
+          path: "**/build/reports/tests/**"
+          if-no-files-found: ignore
+          retention-days: 14
